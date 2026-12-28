@@ -292,10 +292,10 @@ public sealed class Conversation : IVoice, IDisposable
         }
     }
 
-    /// <summary>Starts recognising at the first short gap. If the sentence goes on, the guess is thrown away; if not, the wait was free.</summary>
+    /// <summary>Starts recognising at the first short gap on local GPU whisper-server. Avoids stalling CPU ASR on cancelled guesses.</summary>
     void Guess(float[] s)
     {
-        if (_live?.Open == true || State != Talk.Listening || !_asr.Available) return;
+        if (_live?.Open == true || State != Talk.Listening || !_asr.Speculative) return;
         var c = new CancellationTokenSource();
         _early = (c, _asr.Read(s, c.Token));
         _ = _early.Value.Text.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
@@ -514,7 +514,7 @@ public sealed class Conversation : IVoice, IDisposable
             k.Pipe.Broadcast("caption", new { who = "owner", text, more = false });
             _busy = true;
             var ask = k.Assistant.Ask(text, "voice", false, cts.Token);
-            if (await Task.WhenAny(ask, Task.Delay(2200, cts.Token)) != ask && !cts.IsCancellationRequested)
+            if (await Task.WhenAny(ask, Task.Delay(k.Local.Starting ? 2200 : 5500, cts.Token)) != ask && !cts.IsCancellationRequested)
                 _ = Answer(k.Local.Starting ? Router.Language(text) switch { "hi" => "मैं अभी जाग रहा हूँ, एक मिनट दीजिए।", "hinglish" => "Main abhi jaag raha hoon, ek minute dijiye.", _ => "Waking up, give me a moment." } : Router.Language(text) switch { "hi" => "एक क्षण।", "hinglish" => "Ek second.", _ => "One moment." }, Router.Language(text), null);
             var r = await ask;
             _busy = false;
@@ -579,6 +579,8 @@ public sealed class Conversation : IVoice, IDisposable
         {
             _mouth.Release();
             _spokeUntil = DateTime.UtcNow.AddMilliseconds(500);
+            if (started && !c.IsCancellationRequested && !_mic.Echo && !k.Settings.Flag("voice.headphones"))
+                _ears?.Reset();
             if (State == Talk.Speaking && _busy) Set(Talk.Thinking);
             else if (State == Talk.Speaking) Set(_open && _mic.Running && DateTime.UtcNow < _until.AddSeconds(30) ? Talk.Listening : Talk.Off);
             if (State == Talk.Off && _wake) State = Talk.Waiting;

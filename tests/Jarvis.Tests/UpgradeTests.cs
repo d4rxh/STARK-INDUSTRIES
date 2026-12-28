@@ -232,8 +232,11 @@ public sealed class UpgradeTests : IDisposable
         // Even if the utterance is just "help" without repeating "Jarvis", Turn must NOT drop it back to Rest/Waiting
         var turn = t.GetMethod("Turn", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
         var heard = new Heard("what can you do", "en", 0);
-        await (Task)turn.Invoke(conv, [new float[160], Task.FromResult(heard)])!;
+        var turnTask = (Task)turn.Invoke(conv, [new float[160], Task.FromResult(heard)])!;
+        for (int i = 0; i < 200 && !turnTask.IsCompleted; i++) { if (spk.Samples > 0) spk.Finish(); await Task.Delay(25); }
+        await turnTask;
         Assert.Equal(Talk.Listening, conv.State);
+        Assert.True(spk.Samples > 0);
     }
 
     [Fact]
@@ -242,5 +245,22 @@ public sealed class UpgradeTests : IDisposable
         Assert.True(Conversation.IsSelfEcho("Good morning sir how can I help", "Good morning sir, how can I help you today?"));
         Assert.False(Conversation.IsSelfEcho("Jarvis stop speaking", "Here is the weather forecast for today"));
         Assert.False(Conversation.IsSelfEcho("open YouTube in Edge", "Here is the weather forecast for today"));
+    }
+
+    [Fact]
+    public void EdgeVoice_is_natively_available_without_python_bridge()
+    {
+        var edge = new EdgeVoice(k.Settings, bridge: null);
+        Assert.True(edge.Available);
+        var tok = EdgeTtsNative.GenerateGecV2(1700000000.0);
+        Assert.Equal("2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2", tok);
+    }
+
+    [Fact]
+    public async Task Native_EdgeTts_synthesizes_and_decodes_24khz_pcm_in_csharp()
+    {
+        var pcm = await EdgeTtsNative.SynthesizePcm("Hello sir, native Edge TTS is online.", "en-GB-RyanNeural", "+0%", default);
+        Assert.True(pcm.Length > 10000, $"Expected > 10000 PCM samples at 24kHz, got {pcm.Length}");
+        Assert.Contains(pcm, s => MathF.Abs(s) > 0.05f);
     }
 }

@@ -18,8 +18,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("JARVIS Setup")]
 [assembly: AssemblyProduct("JARVIS")]
-[assembly: AssemblyVersion("0.9.0.0")]
-[assembly: AssemblyFileVersion("0.9.0.0")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
 
 static class Setup
 {
@@ -27,6 +27,7 @@ static class Setup
     public static string Version { get { return Assembly.GetExecutingAssembly().GetName().Version.ToString(3); } }
     public static string Home { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Jarvis"); } }
     static string Menu { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "JARVIS.lnk"); } }
+    static string SettingsMenu { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "JARVIS Settings.lnk"); } }
     static string Desk { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "JARVIS.lnk"); } }
     static string Boot { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "JARVIS.lnk"); } }
 
@@ -97,8 +98,8 @@ static class Setup
                 Directory.CreateDirectory(Path.GetDirectoryName(to)); e.ExtractToFile(to, true); done += e.Length; step((int)(done * 100 / need));
             }
         }
-        foreach (var old in before.Except(now, StringComparer.OrdinalIgnoreCase)) Delete(root, old); File.WriteAllLines(list, now.ToArray()); var exe = Path.Combine(dir, "app", "JarvisSpatial.exe");
-        if (!menu) return; Link(Menu, exe, ""); if (desktop) Link(Desk, exe, ""); if (startup) Link(Boot, exe, "--quiet-start --rest");
+        foreach (var old in before.Except(now, StringComparer.OrdinalIgnoreCase)) Delete(root, old); File.WriteAllLines(list, now.ToArray()); var exe = Path.Combine(dir, "app", "JarvisSpatial.exe"); var setExe = Path.Combine(dir, "app", "JarvisSettings.exe");
+        if (!menu) return; Link(Menu, exe, ""); if (File.Exists(setExe)) Link(SettingsMenu, setExe, "AI"); if (desktop) Link(Desk, exe, ""); if (startup) Link(Boot, exe, "--quiet-start --rest");
         using (var k = Registry.CurrentUser.CreateSubKey(Key))
         {
             var un = Path.Combine(dir, "Uninstall.exe"); k.SetValue("DisplayName", "JARVIS"); k.SetValue("DisplayVersion", Version); k.SetValue("DisplayIcon", exe); k.SetValue("InstallLocation", dir); k.SetValue("UninstallString", "\"" + un + "\""); k.SetValue("QuietUninstallString", "\"" + un + "\" /S"); k.SetValue("EstimatedSize", (int)(need / 1024), RegistryValueKind.DWord); k.SetValue("NoModify", 1, RegistryValueKind.DWord); k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
@@ -127,7 +128,7 @@ static class Setup
     {
         var list = Path.Combine(dir, List); if (!File.Exists(list)) throw new InvalidOperationException("This isn't an installed copy of JARVIS."); var root = Path.GetFullPath(dir).TrimEnd('\\') + "\\"; Quit(dir);
         foreach (var f in File.ReadAllLines(list).Where(x => x.Length > 0)) Delete(root, f); foreach (var log in new[] { "app\\spatial.log", "app\\shell.log" }) Delete(root, log); Delete(root, List); if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
-        if (!plain) { Unlink(Menu, dir); Unlink(Desk, dir); Unlink(Boot, dir); Registry.CurrentUser.DeleteSubKeyTree(Key, false); }
+        if (!plain) { Unlink(Menu, dir); Unlink(SettingsMenu, dir); Unlink(Desk, dir); Unlink(Boot, dir); Registry.CurrentUser.DeleteSubKeyTree(Key, false); }
         if (all && !plain) foreach (var d in new[] { "data", "models" }) { var p = Path.Combine(Home, d); if (Directory.Exists(p)) Directory.Delete(p, true); }
     }
 }

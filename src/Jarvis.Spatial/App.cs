@@ -53,6 +53,7 @@ public sealed partial class App : IDisposable
         _e.Attach(_gpu, _canvas.Root); _unseen = args.Contains("--unseen"); _rest = args.Contains("--rest"); if (!_unseen) _canvas.Show(); Native.SetTimer(_hub.Handle, 1, 1000, 0);
         if (!_unseen) foreach (var (id, vk, name) in Keys) Log.Info($"Ctrl+Alt+{name} {(Native.RegisterHotKey(_hub.Handle, id, 0x4003, vk) ? "registered" : "is taken by another application")}");
         if (!_unseen) TypeHotkey();
+        if (!_unseen) AddTray();
         _core.Connected += on => Draw(() => { _online = on; if (on) _ = Hello(); else { _mic = false; _eye.Set(State.Ambient); _held = false; _eye.Relax(); Home(); } });
         _core.Event += (n, d) => { var c = d.ValueKind == JsonValueKind.Undefined ? d : d.Clone(); Draw(() => Event(n, c)); };
         _ = Task.Run(Commands); _ = Task.Run(Senses); if (_live) _ = _core.Stay(StartCore);
@@ -311,6 +312,7 @@ public sealed partial class App : IDisposable
         {
             case Native.WM_APP: while (_ui.TryDequeue(out var a)) { try { a(); } catch (Exception e) { Log.Error("window", e); } } return 0;
             case Native.WM_APP + 1: Native.PostQuitMessage(1); return 0;
+            case Native.WM_APP + 2: HandleTray((uint)l); return 0;
             case Native.WM_HOTKEY: { var what = (int)w switch { 1 => "talk", 2 => "clear.all", 3 => "review", 4 => "approve", 5 => "decline", 6 => "hud", 7 or 8 => "type", _ => "stop" }; var at = Stopwatch.GetTimestamp(); Draw(() => { if (what == "stop" || !Late(at)) Act("keys", what); }); return 0; }
             case Native.WM_TIMER:
             {   // the old overlay once froze without leaving a trace; this one would say which half stopped
@@ -328,7 +330,52 @@ public sealed partial class App : IDisposable
         using var one = new Mutex(true, @"Local\" + Control, out var mine); if (!mine) return Tell(["hud.on"]);
         using var app = new App(args); Program.StayLoaded(); while (Native.GetMessage(out var m, 0, 0, 0) > 0) { Native.TranslateMessage(ref m); Native.DispatchMessage(ref m); } return 0;
     }
-    public void Dispose() { _stop = true; _wake.Set(); _thread.Join(1500); _core.Dispose(); foreach (var t in _touch.Values) t.Dispose(); _line?.Dispose(); _canvas.Dispose(); _hub.Dispose(); _s?.Dispose(); }
+    public void Dispose() { _stop = true; RemoveTray(); _wake.Set(); _thread.Join(1500); _core.Dispose(); foreach (var t in _touch.Values) t.Dispose(); _line?.Dispose(); _canvas.Dispose(); _hub.Dispose(); _s?.Dispose(); }
+
+    nint _trayIcon; bool _trayAdded;
+    void AddTray()
+    {
+        try
+        {
+            var icoPath = Path.Combine(Assets.Root, "jarvis.ico");
+            if (File.Exists(icoPath)) _trayIcon = Native.LoadImageW(0, icoPath, 1, 16, 16, 0x10);
+            var nid = new Native.NOTIFYICONDATA { cbSize = Marshal.SizeOf<Native.NOTIFYICONDATA>(), hWnd = _hub.Handle, uID = 1, uFlags = 7, uCallbackMessage = Native.WM_APP + 2, hIcon = _trayIcon, szTip = "JARVIS — Click to open, right-click for Settings" };
+            _trayAdded = Native.Shell_NotifyIconW(0, ref nid);
+        }
+        catch (Exception e) { Log.Info("tray: " + e.Message); }
+    }
+    void RemoveTray()
+    {
+        if (_trayAdded) { _trayAdded = false; var nid = new Native.NOTIFYICONDATA { cbSize = Marshal.SizeOf<Native.NOTIFYICONDATA>(), hWnd = _hub.Handle, uID = 1 }; Native.Shell_NotifyIconW(2, ref nid); }
+        if (_trayIcon != 0) { Native.DestroyIcon(_trayIcon); _trayIcon = 0; }
+    }
+    void HandleTray(uint msg)
+    {
+        if (msg is Native.WM_LBUTTONUP or 0x0203) Draw(() => Hud(true));
+        else if (msg == Native.WM_RBUTTONUP)
+        {
+            Native.GetCursorPos(out var pt);
+            Native.SetForegroundWindow(_hub.Handle);
+            var menu = Native.CreatePopupMenu();
+            Native.AppendMenuW(menu, 0, 1, "Show JARVIS");
+            Native.AppendMenuW(menu, 0, 2, "Open Settings");
+            Native.AppendMenuW(menu, 0, 3, "Talk / Listen");
+            Native.AppendMenuW(menu, 0x0800, 0, null);
+            Native.AppendMenuW(menu, 0, 4, "Quit JARVIS");
+            int cmd = Native.TrackPopupMenuEx(menu, 0x0182, pt.X, pt.Y, _hub.Handle, 0);
+            Native.DestroyMenu(menu);
+            if (cmd == 1) Draw(() => Hud(true));
+            else if (cmd == 2) LaunchSettings();
+            else if (cmd == 3) Draw(() => Act("tray", "talk"));
+            else if (cmd == 4) Draw(() => Act("tray", "exit"));
+        }
+    }
+    static void LaunchSettings()
+    {
+        var exe = Path.Combine(AppContext.BaseDirectory, "JarvisSettings.exe");
+        if (!File.Exists(exe)) exe = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "app", "JarvisSettings.exe"));
+        if (File.Exists(exe)) try { Process.Start(new ProcessStartInfo(exe, "AI") { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe) })?.Dispose(); } catch (Exception e) { Log.Error("settings launch", e); }
+    }
 }
 
 public static class Program

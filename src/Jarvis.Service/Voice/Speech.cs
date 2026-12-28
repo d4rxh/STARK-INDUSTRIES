@@ -133,7 +133,7 @@ public sealed class VoiceBridge : IDisposable
             });
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(c);
-            timeout.CancelAfter(8000);
+            timeout.CancelAfter(15000);
             await init.Task.WaitAsync(timeout.Token);
             _ready = true;
         }
@@ -374,6 +374,7 @@ public sealed class Whisper(Settings settings, VoiceBridge? bridge = null, Secre
     static string Model => Path.Combine(Paths.Models, "asr", "ggml-large-v3-turbo-q5_0.bin");
     public static bool Installed => File.Exists(Exe) && File.Exists(Model);
     public bool Available => Installed || bridge?.Available == true || HasCloudAsr();
+    public bool Speculative => Installed;
     public bool Running => _p is { HasExited: false } || bridge?.Available == true;
     string Hint => "JARVIS, Hello Jarvis, Hey Jarvis, YouTube, Edge, Ludo, GitHub, OBS, Blender, script. " + settings.Get("voice.words", "");
 
@@ -527,11 +528,11 @@ public static class Wav
 
 public interface ITalk { string Id { get; } bool Available { get; } IAsyncEnumerable<float[]> Speak(string text, string lang, CancellationToken c); }
 
-/// <summary>Free natural neural voice via Edge-TTS (en-GB-RyanNeural / en-IN-PrabhatNeural / hi-IN-MadhurNeural). Streams sentence-by-sentence.</summary>
-public sealed class EdgeVoice(Settings settings, VoiceBridge bridge) : ITalk
+/// <summary>Built-in free natural neural voice via native C# Edge-TTS (en-GB-RyanNeural / en-IN-PrabhatNeural / hi-IN-MadhurNeural). Streams sentence-by-sentence with zero Python dependency.</summary>
+public sealed class EdgeVoice(Settings settings, VoiceBridge? bridge = null) : ITalk
 {
     public string Id => "edge";
-    public bool Available => bridge.Available && settings.Get("voice.edge", "on") != "off";
+    public bool Available => settings.Get("voice.edge", "on") != "off";
 
     string VoiceFor(string lang) => lang switch
     {
@@ -559,17 +560,30 @@ public sealed class EdgeVoice(Settings settings, VoiceBridge bridge) : ITalk
         return merged.Count > 0 ? merged : [text.Trim()];
     }
 
+    async Task<float[]> SynthOne(string part, string voice, string rate, CancellationToken c)
+    {
+        try
+        {
+            return await EdgeTtsNative.SynthesizePcm(part, voice, rate, c);
+        }
+        catch (Exception e) when (e is not OperationCanceledException && bridge?.Available == true)
+        {
+            Log.Info("native edge-tts fallback to bridge: " + e.Message);
+            return await bridge.Tts(part, voice, rate, c);
+        }
+    }
+
     public async IAsyncEnumerable<float[]> Speak(string text, string lang, [EnumeratorCancellation] CancellationToken c)
     {
         var voice = VoiceFor(lang);
         var rate = Rate();
         var parts = SplitSentences(text);
-        Task<float[]>? next = parts.Count > 0 ? bridge.Tts(parts[0], voice, rate, c) : null;
+        Task<float[]>? next = parts.Count > 0 ? SynthOne(parts[0], voice, rate, c) : null;
         for (int i = 0; i < parts.Count; i++)
         {
             c.ThrowIfCancellationRequested();
             var current = next!;
-            next = i + 1 < parts.Count ? bridge.Tts(parts[i + 1], voice, rate, c) : null;
+            next = i + 1 < parts.Count ? SynthOne(parts[i + 1], voice, rate, c) : null;
             var pcm = await current;
             if (pcm.Length > 0) yield return pcm;
         }

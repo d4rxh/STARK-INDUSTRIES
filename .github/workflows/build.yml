@@ -45,4 +45,5 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --target "$GITHUB_SHA" --title "JARVIS $TAG" --notes "Full JARVIS desktop assistant build (Edge-TTS, Faster-Whisper, Hello Jarvis / Jarvis barge-in wake word, FreeAI & NVIDIA NIM providers, Edge/YouTube & Vision control)."
           fi
-          gh release upload "$TAG" dist/release/JARVIS-Setup-*.exe dist/release/SHA256.txt --clobber
+          sha256sum "$EXE" > dist/release/SHA256.txt
+          gh release upload "$TAG" "$EXE" dist/release/SHA256.txt --clobber

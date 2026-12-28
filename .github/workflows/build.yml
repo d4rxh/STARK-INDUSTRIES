@@ -39,9 +39,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VER=$(tr -d '\r\n' < VERSION)
+          EXE=$(ls dist/release/JARVIS-Setup-*.exe | head -n 1)
+          VER=$(basename "$EXE" .exe | sed 's/^JARVIS-Setup-//')
           TAG="v$VER"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "JARVIS $TAG" --notes "Full JARVIS desktop assistant build (Edge-TTS, Faster-Whisper, Hello Jarvis / Jarvis barge-in wake word, FreeAI & NVIDIA NIM providers, Edge/YouTube & Vision control)."
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "JARVIS $TAG" --notes "Full JARVIS desktop assistant build (Edge-TTS, Faster-Whisper, Hello Jarvis / Jarvis barge-in wake word, FreeAI & NVIDIA NIM providers, Edge/YouTube & Vision control)."
           fi
           gh release upload "$TAG" dist/release/JARVIS-Setup-*.exe dist/release/SHA256.txt --clobber

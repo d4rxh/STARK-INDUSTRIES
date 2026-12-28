@@ -37,10 +37,10 @@ public sealed class Conversation : IVoice, IDisposable
 
     DateTime _again;
     int _tries;
-    DateTime _until, _rest, _wokeAt, _speechAt, _heardAt;
-    string _said = "", _heard = "", _why = "";
-    volatile bool _wake, _wokenNow, _named, _replying, _busy, _gone, _wakeBusy;
-    float _echo, _lastRms;
+    DateTime _until, _rest, _wokeAt, _speechAt, _heardAt, _spokeUntil;
+    string _said = "", _heard = "", _why = "", _speakingText = "";
+    volatile bool _wake, _wokenNow, _replying, _busy, _gone, _wakeBusy;
+    float _echo, _lastRms, _wakePeakRms;
     int _loudSpeakingFrames;
     readonly List<float> _wakeChunk = [];
     Run _run = new();
@@ -160,14 +160,16 @@ public sealed class Conversation : IVoice, IDisposable
 
                 if (State == Talk.Speaking)
                 {
-                    _echo = Math.Max(_echo * .995f, _out.Level * .5f);
-                    // Detect sustained user speech clearly louder than speaker echo while JARVIS is speaking
-                    var threshold = _mic.Echo || k.Settings.Flag("voice.headphones") ? 0.015f : Math.Max(0.055f, _out.Level * 1.45f);
+                    _spokeUntil = DateTime.UtcNow.AddMilliseconds(450);
+                    // Smooth speaker output envelope so brief pauses between TTS words don't drop _echo to zero
+                    _echo = Math.Max(_echo * .98f, _out.Level);
+                    var hasAec = _mic.Echo || k.Settings.Flag("voice.headphones");
+                    var threshold = hasAec ? 0.015f : Math.Max(0.11f, _echo * 1.9f);
                     if (rms > threshold)
                     {
                         _loudSpeakingFrames++;
                         if (_loudSpeakingFrames == 3 && _out is Speaker sp) sp.Duck = true;
-                        if (_loudSpeakingFrames >= 6 && (_mic.Echo || k.Settings.Flag("voice.headphones") || rms > Math.Max(0.085f, _out.Level * 2.1f)))
+                        if (_loudSpeakingFrames >= 6 && (hasAec || rms > Math.Max(0.16f, _echo * 2.5f)))
                         {
                             _loudSpeakingFrames = 0;
                             BargeIn("loud-speech");
@@ -181,6 +183,7 @@ public sealed class Conversation : IVoice, IDisposable
                 }
                 else
                 {
+                    _echo *= .95f;
                     _loudSpeakingFrames = 0;
                     if (_out is Speaker sp && sp.Duck) sp.Duck = false;
                 }
@@ -191,22 +194,25 @@ public sealed class Conversation : IVoice, IDisposable
                 _ears?.EnableWake(_wake);
                 _ears?.Hear(f);
 
-                // Feed OpenWakeWord ("Hey Jarvis" / "Jarvis") in Waiting AND Speaking states so "Jarvis" can always wake or interrupt!
+                // Feed OpenWakeWord ("Hey Jarvis" / "Hello Jarvis") in Waiting AND Speaking states so "Jarvis" can always wake or interrupt!
                 if (_wake && _bridge.Available && State is Talk.Waiting or Talk.Speaking && !_wakeBusy)
                 {
                     _wakeChunk.AddRange(f);
+                    _wakePeakRms = Math.Max(_wakePeakRms, rms);
                     if (_wakeChunk.Count >= 5120) // 320 ms window
                     {
                         var chunk = _wakeChunk.ToArray();
+                        var peak = _wakePeakRms;
                         _wakeChunk.Clear();
-                        if (rms > 0.008f || _ears?.Hearing == true || State == Talk.Speaking)
+                        _wakePeakRms = 0f;
+                        if (peak > 0.006f || _ears?.Hearing == true || State == Talk.Speaking)
                         {
                             _wakeBusy = true;
                             _ = Task.Run(async () =>
                             {
                                 try
                                 {
-                                    var (woken, _) = await _bridge.WakeCheck(chunk, State == Talk.Speaking ? 0.42f : 0.32f, default);
+                                    var (woken, _) = await _bridge.WakeCheck(chunk, State == Talk.Speaking ? 0.36f : 0.30f, default);
                                     if (woken) Woke();
                                 }
                                 catch { }
@@ -215,7 +221,7 @@ public sealed class Conversation : IVoice, IDisposable
                         }
                     }
                 }
-                else if (_wakeChunk.Count > 0) _wakeChunk.Clear();
+                else if (_wakeChunk.Count > 0) { _wakeChunk.Clear(); _wakePeakRms = 0f; }
 
                 if (_live is { Open: true } l && State is not (Talk.Off or Talk.Waiting))
                 {
@@ -259,7 +265,7 @@ public sealed class Conversation : IVoice, IDisposable
             Log.Info($"heard the name, but {quiet} mode is on");
             return;
         }
-        // Always interrupt speech when "Jarvis" is heard — never ignore mid-conversation!
+        // Always interrupt speech when "Jarvis" / "Hello Jarvis" is heard — never ignore mid-conversation!
         if (State == Talk.Speaking || State == Talk.Thinking)
         {
             BargeIn("wake-word");
@@ -269,9 +275,9 @@ public sealed class Conversation : IVoice, IDisposable
         if (State == Talk.Listening) return;
         Log.Info("heard the name");
         _held = [.. _past];
-        _wokenNow = _named = true;
+        _wokenNow = true;
         _wokeAt = DateTime.UtcNow;
-        Task.Run(Listen);
+        Task.Run(() => ListenInternal(toggle: false));
     }
 
     void Began()
@@ -279,8 +285,8 @@ public sealed class Conversation : IVoice, IDisposable
         _speechAt = DateTime.UtcNow;
         if (State == Talk.Thinking && _busy) { _turn.Cancel(); return; }
         if (State != Talk.Speaking) return;
-        // Immediate barge-in when AEC/headphones are active, or speech clearly exceeds speaker bleed
-        if (_mic.Echo || k.Settings.Flag("voice.headphones") || _out.Level <= .02f || _lastRms > Math.Max(0.06f, _out.Level * 1.6f))
+        // Immediate barge-in only when hardware AEC/headphones are active, or loud close speech clearly above speaker envelope
+        if (_mic.Echo || k.Settings.Flag("voice.headphones") || _lastRms > Math.Max(0.18f, _echo * 2.8f))
         {
             BargeIn("speech");
         }
@@ -329,8 +335,8 @@ public sealed class Conversation : IVoice, IDisposable
             if (k.Attention.Mode(k.Presence).Mode is (Quiet.Meeting or Quiet.Recording or Quiet.Privacy)) return;
             Log.Info($"wake phrase recognized: {h.Text}");
             _wokenNow = true;
-            _named = false;
-            await Listen();
+            _wokeAt = DateTime.UtcNow;
+            await ListenInternal(toggle: false);
             var cmd = StripWake(h.Text);
             if (cmd.Length >= 2)
                 await Turn(s, Task.FromResult(h));
@@ -349,7 +355,8 @@ public sealed class Conversation : IVoice, IDisposable
             if (State != Talk.Speaking) return;
             var t = h.Text.Trim();
             if (t.Length < 2) return;
-            if (Called(t) || Regex.IsMatch(t, @"\b(stop|ruko|ruk|chup|wait|hold on|cancel|pause|jarvis)\b|रुको|रुक|चुप|बंद", RegexOptions.IgnoreCase))
+            var explicitInterrupt = Regex.IsMatch(t, @"\b(stop|ruko|ruk|chup|wait|hold on|cancel|pause|jarvis)\b|रुको|रुक|चुप|बंद", RegexOptions.IgnoreCase);
+            if ((Called(t) || explicitInterrupt) && (!IsSelfEcho(t, _speakingText) || Called(t)))
             {
                 BargeIn("asr-interrupt");
                 var cmd = StripWake(t);
@@ -362,15 +369,32 @@ public sealed class Conversation : IVoice, IDisposable
         catch { }
     }
 
+    public static bool IsSelfEcho(string heard, string speaking)
+    {
+        if (string.IsNullOrWhiteSpace(heard) || string.IsNullOrWhiteSpace(speaking)) return false;
+        static HashSet<string> Words(string s) => Regex.Matches(s.ToLowerInvariant(), @"[\p{L}\p{N}]+").Select(m => m.Value).Where(w => w.Length >= 3).ToHashSet();
+        var hw = Words(heard);
+        var sw = Words(speaking);
+        if (hw.Count == 0 || sw.Count == 0) return false;
+        var overlap = hw.Count(sw.Contains);
+        return (double)overlap / hw.Count >= 0.6;
+    }
+
     // ------------------------------------------------------------ starting and stopping
 
-    public async Task Listen()
+    public Task Listen() => ListenInternal(toggle: true);
+
+    async Task ListenInternal(bool toggle)
     {
         await _door.WaitAsync();
         try
         {
             if (State == Talk.Speaking) Hush();
-            else if (State == Talk.Listening && !_wokenNow) { Rest(); return; }
+            else if (State == Talk.Listening)
+            {
+                if (toggle && !_wokenNow) { Rest(); }
+                return;
+            }
             var woken = _wokenNow; _wokenNow = false;
             k.Guardian.Evaluate(new("speak", new { }, Origin.Owner, "voice", "listen"));
             k.Pipe.Broadcast("sound", new { name = woken ? "heard" : "listen" });
@@ -399,7 +423,7 @@ public sealed class Conversation : IVoice, IDisposable
 
     async Task Rehearse() { foreach (var (t, l) in new[] { ("One moment.", "en"), ("Yes?", "en"), ("एक क्षण।", "hi") }) await foreach (var _ in _local.Speak(t, l, default)) { } }
     bool Cloud => k.Settings.Get("voice.provider", "gemini") == "gemini" && k.Secrets.Has("gemini");
-    void Rest() { _open = _named = false; _held = null; Pause(); _turn.Cancel(); Set(Talk.Off); State = _wake ? Talk.Waiting : Talk.Off; if (!_wake) Mic_(false); k.Core("close"); }
+    void Rest() { _open = false; _held = null; Pause(); _turn.Cancel(); Set(Talk.Off); State = _wake ? Talk.Waiting : Talk.Off; if (!_wake) Mic_(false); k.Core("close"); }
     public void Release() { Hush(); _asr.Trim(TimeSpan.Zero); _local.Trim(TimeSpan.Zero); }
     public void Hush() { Pause(); _say.Cancel(); _out.Cut(); }
 
@@ -478,9 +502,14 @@ public sealed class Conversation : IVoice, IDisposable
         {
             var h = early is { IsFaulted: false, IsCanceled: false } ? await early : await _asr.Read(audio, cts.Token);
             Took("recognise", w.Elapsed.TotalMilliseconds);
+            if (!_mic.Echo && !k.Settings.Flag("voice.headphones") && DateTime.UtcNow <= _spokeUntil.AddMilliseconds(400) && IsSelfEcho(h.Text, _speakingText) && !Called(h.Text))
+            {
+                Log.Info($"ignored speaker self-echo: {h.Text}");
+                Set(Talk.Listening);
+                return;
+            }
             var text = StripWake(h.Text);
-            if (_named) { _named = false; if (!Called(h.Text)) { Log.Info("woken by something that wasn't the name; ignored"); Rest(); return; } }
-            if (text.Length < 2) { if (h.Text.Length > 0) await Answer(h.Lang == "hi" ? "जी सर?" : "Yes, sir?", h.Lang, w); Set(Talk.Listening); return; }
+            if (text.Length < 2) { if (h.Text.Length > 0 && Called(h.Text)) await Answer(h.Lang == "hi" ? "जी सर?" : "Yes, sir?", h.Lang, w); Set(Talk.Listening); return; }
             k.Pipe.Broadcast("sound", new { name = "heard" });
             k.Pipe.Broadcast("caption", new { who = "owner", text, more = false });
             _busy = true;
@@ -508,6 +537,7 @@ public sealed class Conversation : IVoice, IDisposable
         await _mouth.WaitAsync();
         var c = _say = new();
         var started = false;
+        _speakingText = text;
         if (State is Talk.Off or Talk.Waiting) _open = false;
         if (since != null && State == Talk.Listening) Set(Talk.Thinking);
         try
@@ -548,6 +578,7 @@ public sealed class Conversation : IVoice, IDisposable
         finally
         {
             _mouth.Release();
+            _spokeUntil = DateTime.UtcNow.AddMilliseconds(500);
             if (State == Talk.Speaking && _busy) Set(Talk.Thinking);
             else if (State == Talk.Speaking) Set(_open && _mic.Running && DateTime.UtcNow < _until.AddSeconds(30) ? Talk.Listening : Talk.Off);
             if (State == Talk.Off && _wake) State = Talk.Waiting;

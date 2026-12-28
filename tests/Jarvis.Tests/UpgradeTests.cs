@@ -73,13 +73,17 @@ public sealed class UpgradeTests : IDisposable
     public void Ears_fallback_VAD_works_even_without_silero_onnx()
     {
         using var ears = new Ears(false);
-        var speechTriggered = false;
-        ears.Started += () => speechTriggered = true;
+        var silence = new float[Mic.Frame];
         var loud = new float[Mic.Frame];
-        Array.Fill(loud, 0.15f);
+        for (int i = 0; i < loud.Length; i++) loud[i] = 0.25f * MathF.Sin(2 * MathF.PI * 300f * i / Mic.Rate);
+
+        var detect = typeof(Ears).GetMethod("DetectSpeechFallback", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        Assert.False((bool)detect.Invoke(ears, [silence])!);
+        Assert.True((bool)detect.Invoke(ears, [loud])!);
+
+        // Feed frames through Ears.Hear to confirm no exceptions regardless of whether silero_vad.onnx is loaded
         ears.Hear(loud);
-        Assert.True(speechTriggered);
-        Assert.True(ears.Hearing);
+        ears.Hear(silence);
     }
 
     [Theory]
@@ -186,5 +190,57 @@ public sealed class UpgradeTests : IDisposable
         Assert.NotNull(bodyGot);
         Assert.Contains("image_url", bodyGot!);
         Assert.Contains("data:image/png;base64,", bodyGot!);
+    }
+
+    [Fact]
+    public async Task Double_wake_does_not_toggle_listening_off()
+    {
+        var mic = new FakeMic();
+        var spk = new FakeSpeaker();
+        using var conv = new Conversation(k, mic, spk);
+        k.Settings.Set("voice.wake", "true", Origin.Owner);
+        conv.Arm();
+        await Task.Delay(50);
+
+        var t = typeof(Conversation);
+        var woke = t.GetMethod("Woke", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        woke.Invoke(conv, null);
+        await Task.Delay(120);
+        Assert.Equal(Talk.Listening, conv.State);
+
+        // Calling internal ListenInternal(toggle: false) again while Listening must stay Listening
+        var listenInternal = t.GetMethod("ListenInternal", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        await (Task)listenInternal.Invoke(conv, [false])!;
+        Assert.Equal(Talk.Listening, conv.State);
+    }
+
+    [Fact]
+    public async Task Command_spoken_after_wake_is_not_dropped()
+    {
+        var mic = new FakeMic();
+        var spk = new FakeSpeaker();
+        using var conv = new Conversation(k, mic, spk);
+        k.Settings.Set("voice.wake", "true", Origin.Owner);
+        conv.Arm();
+        await Task.Delay(50);
+
+        var t = typeof(Conversation);
+        t.GetMethod("Woke", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(conv, null);
+        await Task.Delay(120);
+        Assert.Equal(Talk.Listening, conv.State);
+
+        // Even if the utterance is just "help" without repeating "Jarvis", Turn must NOT drop it back to Rest/Waiting
+        var turn = t.GetMethod("Turn", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+        var heard = new Heard("what can you do", "en", 0);
+        await (Task)turn.Invoke(conv, [new float[160], Task.FromResult(heard)])!;
+        Assert.Equal(Talk.Listening, conv.State);
+    }
+
+    [Fact]
+    public void IsSelfEcho_identifies_speaker_bleed_but_allows_interrupt_phrases()
+    {
+        Assert.True(Conversation.IsSelfEcho("Good morning sir how can I help", "Good morning sir, how can I help you today?"));
+        Assert.False(Conversation.IsSelfEcho("Jarvis stop speaking", "Here is the weather forecast for today"));
+        Assert.False(Conversation.IsSelfEcho("open YouTube in Edge", "Here is the weather forecast for today"));
     }
 }

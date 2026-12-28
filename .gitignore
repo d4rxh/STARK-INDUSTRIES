@@ -1,0 +1,17 @@
+bin/
+obj/
+.nuget/
+.cache/
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+.wrangler/
+/data/
+/models/
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.user
+.serena/cache/

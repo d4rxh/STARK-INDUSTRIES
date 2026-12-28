@@ -1,0 +1,190 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Jarvis.Core;
+using Jarvis.Core.Mind;
+using Jarvis.Core.Store;
+using Jarvis.Core.Wire;
+using Jarvis.Hands;
+using Jarvis.Service;
+using Jarvis.Voice;
+
+namespace Jarvis.Tests;
+
+public sealed class UpgradeTests : IDisposable
+{
+    readonly string _dir = Path.Combine(Path.GetTempPath(), "jarvis-upg-" + Guid.NewGuid().ToString("n"));
+    readonly Kernel k;
+
+    public UpgradeTests()
+    {
+        k = new Kernel(_dir, minds: x => [x.Cloud]);
+    }
+
+    public void Dispose()
+    {
+        k.Dispose();
+        try { Directory.Delete(_dir, true); } catch (IOException) { }
+    }
+
+    [Fact]
+    public void FreeAI_and_NVIDIA_providers_are_configured_with_correct_urls_and_models()
+    {
+        var freeai = Provider.Of("freeai");
+        Assert.NotNull(freeai);
+        Assert.Equal("https://www.freeai.com/api/v1", freeai!.Base);
+        Assert.Equal("auto/chat:free", k.Cloud.Model(freeai));
+
+        var nvidia = Provider.Of("nvidia");
+        Assert.NotNull(nvidia);
+        Assert.Equal("https://integrate.api.nvidia.com/v1", nvidia!.Base);
+        Assert.Equal("meta/llama-3.3-70b-instruct", k.Cloud.Model(nvidia));
+
+        var (freeModels, freeBest) = CloudMind.Pick("freeai", """{"data":[{"id":"auto/coding:free"},{"id":"auto/chat:free"},{"id":"llama-3-embed"}]}""");
+        Assert.Equal("auto/chat:free", freeBest);
+        Assert.DoesNotContain(freeModels, m => m.Contains("embed"));
+
+        var (nvModels, nvBest) = CloudMind.Pick("nvidia", """{"data":[{"id":"nvidia/nv-embedqa-e5-v5"},{"id":"meta/llama-3.3-70b-instruct"},{"id":"qwen/qwen2.5-72b-instruct"}]}""");
+        Assert.Equal("meta/llama-3.3-70b-instruct", nvBest);
+        Assert.DoesNotContain(nvModels, m => m.Contains("embed"));
+    }
+
+    [Fact]
+    public void Jarvis_rename_and_pipe_names_are_consistent()
+    {
+        Assert.Equal("jarvis-core", Peer.Name);
+        Assert.EndsWith("jarvis.db", k.Db.GetType().Name == "Db" ? Path.Combine(_dir, "jarvis.db") : "");
+        Assert.True(File.Exists(Path.Combine(_dir, "jarvis.db")));
+    }
+
+    [Theory]
+    [InlineData("Hello Jarvis", true)]
+    [InlineData("Hey Jarvis, open YouTube", true)]
+    [InlineData("Jarvis", true)]
+    [InlineData("जार्विस सुनो", true)]
+    [InlineData("hello world", false)]
+    public void Wake_word_recognises_Hello_Jarvis_and_Jarvis(string heard, bool expected)
+    {
+        Assert.Equal(expected, Conversation.Called(heard));
+    }
+
+    [Fact]
+    public void Ears_fallback_VAD_works_even_without_silero_onnx()
+    {
+        using var ears = new Ears(false);
+        var speechTriggered = false;
+        ears.Started += () => speechTriggered = true;
+        var loud = new float[Mic.Frame];
+        Array.Fill(loud, 0.15f);
+        ears.Hear(loud);
+        Assert.True(speechTriggered);
+        Assert.True(ears.Hearing);
+    }
+
+    [Theory]
+    [InlineData("15 min", 900)]
+    [InlineData("15 minutes", 900)]
+    [InlineData("15:00", 900)]
+    [InlineData("1:30:00", 5400)]
+    [InlineData("900", 900)]
+    [InlineData("1 hour 5 min", 3900)]
+    public void BrowserControl_parses_timestamps_accurately(string raw, int expectedSeconds)
+    {
+        Assert.Equal(expectedSeconds, BrowserControl.ParseSeconds(raw));
+    }
+
+    [Theory]
+    [InlineData("open edge and open youtube", "browser.open")]
+    [InlineData("edge kholke fir youtube kholo", "browser.open")]
+    [InlineData("open youtube in edge", "browser.open")]
+    [InlineData("seek to 15 minutes", "youtube.seek")]
+    [InlineData("video ko 15 min pe leke jao", "youtube.seek")]
+    [InlineData("seek to 15:00", "youtube.seek")]
+    public void Router_understands_browser_and_youtube_seek_commands(string text, string expectedIntent)
+    {
+        var intent = Router.Read(text);
+        Assert.NotNull(intent);
+        Assert.Equal(expectedIntent, intent!.Name);
+    }
+
+    [Fact]
+    public void Tools_include_browser_youtube_vision_click_keys_and_window_controls()
+    {
+        var tools = Tools.For(k, k.Assistant, "test", "en", new Run(), (_, _) => { }, _ => { });
+        var names = tools.Select(t => t.Name).ToHashSet();
+        Assert.Contains("browser_open", names);
+        Assert.Contains("youtube_control", names);
+        Assert.Contains("vision_look", names);
+        Assert.Contains("click_at", names);
+        Assert.Contains("keys_press", names);
+        Assert.Contains("wait_seconds", names);
+        Assert.Contains("window_list", names);
+    }
+
+    [Fact]
+    public void Whisper_tidy_fixes_jarvis_variants()
+    {
+        Assert.Equal("Jarvis open Edge", Whisper.Tidy("Jarvas open Edge"));
+        Assert.Equal("Hello Jarvis", Whisper.Tidy("Hello जार्विस"));
+    }
+
+    [Fact]
+    public async Task Woke_during_speaking_interrupts_immediately_even_after_two_seconds()
+    {
+        var mic = new FakeMic();
+        var spk = new FakeSpeaker();
+        using var conv = new Conversation(k, mic, spk);
+        k.Settings.Set("voice.wake", "true", Origin.Owner);
+        conv.Arm();
+
+        // Simulate JARVIS speaking for > 3 seconds
+        var t = typeof(Conversation);
+        var fState = t.GetProperty("State")!;
+        fState.SetValue(conv, Talk.Speaking);
+        t.GetField("_speechAt", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .SetValue(conv, DateTime.UtcNow.AddSeconds(-5));
+
+        t.GetMethod("Woke", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .Invoke(conv, null);
+
+        await Task.Delay(50);
+        Assert.Equal(Talk.Listening, conv.State);
+        Assert.True(spk.Cuts > 0);
+    }
+
+    [Fact]
+    public async Task CloudMind_See_sends_multimodal_image_url_payload()
+    {
+        using var web = new HttpListener();
+        var tcp = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        tcp.Start();
+        var port = ((IPEndPoint)tcp.LocalEndpoint).Port;
+        tcp.Stop();
+        web.Prefixes.Add($"http://127.0.0.1:{port}/");
+        web.Start();
+
+        string? bodyGot = null;
+        _ = Task.Run(async () =>
+        {
+            var ctx = await web.GetContextAsync();
+            bodyGot = await new StreamReader(ctx.Request.InputStream, Encoding.UTF8).ReadToEndAsync();
+            var resp = Encoding.UTF8.GetBytes(Json.Write(new { choices = new[] { new { message = new { content = "Dice at [500, 820]" } } }, usage = new { prompt_tokens = 10, completion_tokens = 5 } }));
+            ctx.Response.ContentType = "application/json";
+            await ctx.Response.OutputStream.WriteAsync(resp);
+            ctx.Response.Close();
+        });
+
+        k.Settings.Set("cloud.provider", "custom", Origin.Owner);
+        k.Settings.Set("cloud.url", $"http://127.0.0.1:{port}/v1", Origin.Owner);
+        k.Settings.Set("cloud.model.custom", "vision-test", Origin.Owner);
+        k.Settings.Set("mind.cloud", "true", Origin.Owner);
+
+        var png = new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 };
+        var res = await k.Cortex.See(png, "Find the dice", false, default);
+        Assert.Contains("[500, 820]", res);
+        Assert.NotNull(bodyGot);
+        Assert.Contains("image_url", bodyGot!);
+        Assert.Contains("data:image/png;base64,", bodyGot!);
+    }
+}

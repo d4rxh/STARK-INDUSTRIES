@@ -267,8 +267,8 @@ public sealed class Ears : IDisposable
         }
     }
 
-    /// <summary>How readily the name is heard: more boost or a lower threshold wakes more easily, and more often by mistake.</summary>
-    public static float Boost = 2.0f, Sure = .10f;
+    /// <summary>How readily the name is heard: tuned to avoid phantom ambient wakes while catching "Hello Jarvis" / "Hey Jarvis" / "Jarvis".</summary>
+    public static float Boost = 1.6f, Sure = .22f;
 
     public void EnableWake(bool on)
     {
@@ -550,14 +550,16 @@ public sealed class EdgeVoice(Settings settings, VoiceBridge? bridge = null) : I
 
     static List<string> SplitSentences(string text)
     {
-        var raw = Regex.Split(text.Trim(), @"(?<=[.!?।])\s+").Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
+        var clean = text.Trim();
+        if (clean.Length <= 500) return clean.Length > 0 ? [clean] : [];
+        var raw = Regex.Split(clean, @"(?<=[.!?।])\s+").Where(s => !string.IsNullOrWhiteSpace(s)).ToList();
         var merged = new List<string>();
         foreach (var s in raw)
         {
-            if (merged.Count > 0 && merged[^1].Length < 40) merged[^1] += " " + s;
+            if (merged.Count > 0 && merged[^1].Length + s.Length + 1 <= 450) merged[^1] += " " + s;
             else merged.Add(s);
         }
-        return merged.Count > 0 ? merged : [text.Trim()];
+        return merged.Count > 0 ? merged : [clean];
     }
 
     async Task<float[]> SynthOne(string part, string voice, string rate, CancellationToken c)

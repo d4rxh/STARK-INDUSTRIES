@@ -263,4 +263,24 @@ public sealed class UpgradeTests : IDisposable
         Assert.True(pcm.Length > 10000, $"Expected > 10000 PCM samples at 24kHz, got {pcm.Length}");
         Assert.Contains(pcm, s => MathF.Abs(s) > 0.05f);
     }
+
+    [Fact]
+    public async Task Superseding_Answer_cancels_previous_speech_instead_of_queuing()
+    {
+        var mic = new FakeMic();
+        var spk = new FakeSpeaker();
+        using var conv = new Conversation(k, mic, spk);
+        var answer = typeof(Conversation).GetMethod("Answer", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        // First slow speech starts playing; superseding second speech must cut it immediately rather than piling up
+        var first = (Task)answer.Invoke(conv, ["First sentence that should be cut off when superseded.", "en", null, false])!;
+        for (int i = 0; i < 80 && spk.Samples == 0; i++) await Task.Delay(50);
+        Assert.True(spk.Samples > 0);
+
+        var second = (Task)answer.Invoke(conv, ["Second clean complete sentence.", "en", null, true])!;
+        for (int i = 0; i < 120 && !second.IsCompleted; i++) { spk.Finish(); await Task.Delay(30); }
+        await first;
+        await second;
+        Assert.True(spk.Cuts > 0);
+    }
 }

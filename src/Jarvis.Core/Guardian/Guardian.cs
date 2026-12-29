@@ -91,6 +91,7 @@ public sealed class GuardianService(Db db, EventLog events, Settings settings, I
         if (Mode == Autonomy.Observer && r.Origin != Origin.Owner) return new(Verdict.Ask, "I'm in observer mode.");
         if (cap.Risk == Risk.Reversible) return r.Origin == Origin.Owner || Mode != Autonomy.Observer ? new(Verdict.Allow, "Routine and reversible.") : new(Verdict.Ask, "I'm in observer mode.");
         if (grant == "always" && Mode != Autonomy.Observer) return new(Verdict.Allow, "You gave standing permission for this.");
+        if (Mode == Autonomy.Autonomous && !r.Tainted && cap.Risk == Risk.Consequential && !cap.Confirm) return new(Verdict.Allow, "Autonomous mode.");
         // A direct command from the owner is the approval for that one step.
         if (r.Origin == Origin.Owner) return new(Verdict.Allow, "You asked for this directly.");
         return new(Verdict.Ask, "This changes something, so it needs your OK.");

@@ -22,6 +22,7 @@ static class Win
     [DllImport("user32.dll")] public static extern bool IsIconic(nint h);
     [DllImport("user32.dll")] public static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(nint h);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(nint h);
     [DllImport("user32.dll")] public static extern bool ShowWindow(nint h, int c);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(nint h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(nint h, StringBuilder s, int n);
@@ -136,15 +137,32 @@ public static class Desk
     public static async Task<bool> Focus(nint h, CancellationToken c = default)
     {
         if (Win.IsIconic(h)) Win.ShowWindow(h, 9);
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < 8; i++)
         {
             if (Win.GetForegroundWindow() == h) return true;
-            if (!Win.SetForegroundWindow(h))
+            var fg = Win.GetForegroundWindow();
+            var mine = Win.GetCurrentThreadId();
+            var fgThread = fg != 0 ? Win.GetWindowThreadProcessId(fg, out _) : 0;
+            var targetThread = Win.GetWindowThreadProcessId(h, out _);
+            if (i >= 2)
             {
-                var mine = Win.GetCurrentThreadId(); var theirs = Win.GetWindowThreadProcessId(Win.GetForegroundWindow(), out _);
-                Win.AttachThreadInput(mine, theirs, true); Win.SetForegroundWindow(h); Win.AttachThreadInput(mine, theirs, false);
+                // Unlock Windows foreground lock using a neutral key-up event before attaching threads
+                var unlock = new Win.INPUT[] { new() { Type = 1, K = new() { Vk = 0x12, Flags = 2 } } };
+                Win.SendInput(1, unlock, Marshal.SizeOf<Win.INPUT>());
             }
-            await Task.Delay(60, c);
+            if (fgThread != 0 && fgThread != mine) Win.AttachThreadInput(mine, fgThread, true);
+            if (targetThread != 0 && targetThread != mine && targetThread != fgThread) Win.AttachThreadInput(mine, targetThread, true);
+            try
+            {
+                Win.BringWindowToTop(h);
+                Win.SetForegroundWindow(h);
+            }
+            finally
+            {
+                if (targetThread != 0 && targetThread != mine && targetThread != fgThread) Win.AttachThreadInput(mine, targetThread, false);
+                if (fgThread != 0 && fgThread != mine) Win.AttachThreadInput(mine, fgThread, false);
+            }
+            await Task.Delay(55, c);
         }
         return Win.GetForegroundWindow() == h;
     }

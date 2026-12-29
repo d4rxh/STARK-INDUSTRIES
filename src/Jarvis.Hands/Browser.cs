@@ -423,26 +423,36 @@ public static class BrowserControl
         return false;
     }
 
-    static bool TryInvokeCloseOtherTabsMenuItem()
+    static bool TryInvokeCloseOtherTabsMenuItem(uint browserPid)
     {
         try
         {
             var root = Uia.Auto.GetRootElement();
+            var topWins = root.FindAll(TreeScope.TreeScope_Children, Uia.Auto.RawViewCondition);
             var cond = Uia.Auto.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_MenuItemControlTypeId);
-            var items = root.FindAll(TreeScope.TreeScope_Descendants, cond);
-            for (int i = 0; i < Math.Min(items?.Length ?? 0, 80); i++)
+            for (int w = 0; w < (topWins?.Length ?? 0); w++)
             {
-                var el = items!.GetElement(i);
-                var name = el.CurrentName ?? "";
-                if (name.Contains("close other tabs", StringComparison.OrdinalIgnoreCase) ||
-                    name.Contains("close all other tabs", StringComparison.OrdinalIgnoreCase))
+                var win = topWins!.GetElement(w);
+                try
                 {
-                    if (el.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId) is IUIAutomationInvokePattern inv)
+                    if ((uint)win.CurrentProcessId != browserPid) continue;
+                    var items = win.FindAll(TreeScope.TreeScope_Descendants, cond);
+                    for (int i = 0; i < Math.Min(items?.Length ?? 0, 50); i++)
                     {
-                        inv.Invoke();
-                        return true;
+                        var el = items!.GetElement(i);
+                        var name = el.CurrentName ?? "";
+                        if (name.Contains("close other tabs", StringComparison.OrdinalIgnoreCase) ||
+                            name.Contains("close all other tabs", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (el.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId) is IUIAutomationInvokePattern inv)
+                            {
+                                inv.Invoke();
+                                return true;
+                            }
+                        }
                     }
                 }
+                catch (COMException) { }
             }
         }
         catch (COMException) { }
@@ -509,7 +519,7 @@ public static class BrowserControl
             // Primary: Right-click the selected tab to use the browser's built-in "Close other tabs" command (never closes the active tab!)
             await hands.ClickScreen(keep.Cx, keep.Cy, "right", c);
             await Task.Delay(280, c);
-            if (TryInvokeCloseOtherTabsMenuItem())
+            if (TryInvokeCloseOtherTabsMenuItem(w.Pid))
             {
                 await Task.Delay(250, c);
                 var after = GetTabs(w.Handle);

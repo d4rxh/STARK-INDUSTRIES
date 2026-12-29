@@ -325,4 +325,18 @@ public sealed class UpgradeTests : IDisposable
 
         Assert.Equal(Talk.Thinking, conv.State);
     }
+
+    [Fact]
+    public void Owner_ordered_controls_do_not_require_repeated_approvals_while_grave_actions_still_do()
+    {
+        Assert.True(Onscreen.AllowByCommand("play the first video", "Official Trailer", "button"));
+        Assert.True(Onscreen.AllowByCommand("click Download", "Download", "button"));
+        Assert.True(Onscreen.AllowByCommand("Ludo khelo apna turn chalo", "Roll Dice", "button"));
+        Assert.False(Onscreen.AllowByCommand("get this ready to go out whenever", "Publish", "button"));
+        Assert.False(Onscreen.AllowByCommand("click Publish", "Publish", "button"));
+
+        k.Settings.Set("autonomy", "autonomous", Origin.Owner);
+        var d = k.Guardian.Evaluate(new("input.act", new { app = "msedge" }, Origin.Model, "spoken", "Click", Tainted: false, Named: false));
+        Assert.Equal(Jarvis.Core.Guardian.Verdict.Allow, d.Verdict);
+    }
 }

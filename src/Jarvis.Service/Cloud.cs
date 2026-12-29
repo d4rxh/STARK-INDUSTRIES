@@ -97,7 +97,7 @@ public sealed class CloudMind(Settings settings, Secrets secrets, Usage usage) :
         };
         var msgs = new JsonArray
         {
-            new JsonObject { ["role"] = "system", ["content"] = "You are JARVIS's visual screen analyzer. Be precise with UI elements, text, buttons, game states, and coordinates." },
+            new JsonObject { ["role"] = "system", ["content"] = "You are JARVIS's visual screen analyzer. Screenshots carry a 0..1000 coordinate grid overlay with cyan vertical X rulers (100..900) and amber horizontal Y rulers (100..900), plus a magenta (+) cursor marker when visible. Read the nearest ruler lines directly and report exact [x, y] coordinates in 0..1000 space for every interactive target asked about." },
             new JsonObject { ["role"] = "user", ["content"] = content },
         };
         try

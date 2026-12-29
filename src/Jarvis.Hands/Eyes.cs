@@ -111,6 +111,17 @@ public static class Ocr
     /// <summary>Captures a window (or full primary screen if window == 0) as PNG bytes plus its exact virtual screen bounds.</summary>
     public static async Task<(byte[] Png, Box Bounds)> CapturePng(nint window = 0, uint maxWidth = 1440, CancellationToken c = default)
     {
+        var (_, raw, b, _, _, _) = await CaptureAnnotatedPng(window, maxWidth, annotateGrid: false, c);
+        return (raw, b);
+    }
+
+    /// <summary>
+    /// Captures a window (or full screen) returning both the NOCA 0..1000 coordinate-grid annotated PNG
+    /// (for accurate VLM coordinate grounding) and the raw unannotated PNG (for lossless zoom crops), plus a fast 32x32 signature.
+    /// </summary>
+    public static async Task<(byte[] GridPng, byte[] RawPng, Box Bounds, byte[] Signature, double? CursorNx, double? CursorNy)> CaptureAnnotatedPng(
+        nint window = 0, uint maxWidth = 1440, bool annotateGrid = true, CancellationToken c = default)
+    {
         Box b;
         byte[] px;
         if (window != 0 && Win.GetWindowRect(window, out var r) && r.W >= 8 && r.H >= 8)
@@ -123,22 +134,44 @@ public static class Ocr
             b = new Box { Left = 0, Top = 0, Right = GetSystemMetrics(0), Bottom = GetSystemMetrics(1) };
             px = await Task.Run(() => Grab(b.Left, b.Top, b.W, b.H), c);
         }
-        using var bmp = SoftwareBitmap.CreateCopyFromBuffer(System.Runtime.InteropServices.WindowsRuntime.WindowsRuntimeBufferExtensions.AsBuffer(px), BitmapPixelFormat.Bgra8, b.W, b.H, BitmapAlphaMode.Ignore);
-        using var ms = new Windows.Storage.Streams.InMemoryRandomAccessStream();
-        var enc = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, ms).AsTask(c);
-        enc.SetSoftwareBitmap(bmp);
-        if (b.W > maxWidth && maxWidth > 0)
+
+        double? curNx = null, curNy = null;
+        if (Win.GetCursorPos(out var cur) && cur.X >= b.Left && cur.X < b.Right && cur.Y >= b.Top && cur.Y < b.Bottom)
         {
-            enc.BitmapTransform.ScaledWidth = maxWidth;
-            enc.BitmapTransform.ScaledHeight = (uint)Math.Max(1, Math.Round(b.H * (maxWidth / (double)b.W)));
-            enc.BitmapTransform.InterpolationMode = BitmapInterpolationMode.Fant;
+            curNx = Math.Clamp((cur.X - b.Left) * 1000.0 / Math.Max(1, b.W), 0.0, 1000.0);
+            curNy = Math.Clamp((cur.Y - b.Top) * 1000.0 / Math.Max(1, b.H), 0.0, 1000.0);
         }
-        await enc.FlushAsync().AsTask(c);
-        ms.Seek(0);
-        using var net = ms.AsStreamForRead();
-        using var outMs = new MemoryStream();
-        await net.CopyToAsync(outMs, c);
-        return (outMs.ToArray(), b);
+
+        var sig = NocaGrid.ComputeSignature(px, b.W, b.H);
+        var rawPng = await NocaGrid.EncodeBgraToPngAsync(px, b.W, b.H, maxWidth, c);
+        if (!annotateGrid) return (rawPng, rawPng, b, sig, curNx, curNy);
+
+        var (bgra, gw, gh) = await NocaGrid.DecodePngBgraAsync(rawPng, c);
+        NocaGrid.AnnotateBgra(bgra, gw, gh, curNx, curNy);
+        var gridPng = await NocaGrid.EncodeBgraToPngAsync(bgra, gw, gh, 0, c);
+        return (gridPng, rawPng, b, sig, curNx, curNy);
+    }
+
+    /// <summary>Grabs a fast 32x32 frame intensity signature of a window (or screen) for pre/post action change comparison.</summary>
+    public static byte[] SampleSignature(nint window = 0)
+    {
+        try
+        {
+            Box b;
+            byte[] px;
+            if (window != 0 && Win.GetWindowRect(window, out var r) && r.W >= 8 && r.H >= 8)
+            {
+                b = r;
+                px = Own(window, b.W, b.H) ?? Grab(b.Left, b.Top, b.W, b.H);
+            }
+            else
+            {
+                b = new Box { Left = 0, Top = 0, Right = GetSystemMetrics(0), Bottom = GetSystemMetrics(1) };
+                px = Grab(b.Left, b.Top, b.W, b.H);
+            }
+            return NocaGrid.ComputeSignature(px, b.W, b.H);
+        }
+        catch { return []; }
     }
 
     [DllImport("user32.dll")] static extern bool PrintWindow(nint h, nint dc, uint flags);

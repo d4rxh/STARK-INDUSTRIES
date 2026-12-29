@@ -173,37 +173,151 @@ public sealed partial class HandsService(IPointer? pointer = null)
         finally { One.Release(); }
     }
 
+    static (int AbsX, int AbsY) ToAbsoluteVirtual(int sx, int sy)
+    {
+        int vx = Win.GetSystemMetrics(76), vy = Win.GetSystemMetrics(77);
+        int vw = Math.Max(1, Win.GetSystemMetrics(78)), vh = Math.Max(1, Win.GetSystemMetrics(79));
+        return ((int)(((sx - vx) * 65536L + vw / 2) / vw), (int)(((sy - vy) * 65536L + vh / 2) / vh));
+    }
+
+    async Task<(Box Bounds, int Sx, int Sy)?> ResolvePoint(nint window, int normX, int normY, CancellationToken c)
+    {
+        Box b;
+        if (window != 0)
+        {
+            Guard(window);
+            if (!await Desk.Focus(window, c)) return null;
+            if (!Win.GetWindowRect(window, out b) || b.W < 8 || b.H < 8) return null;
+        }
+        else
+        {
+            b = new Box { Left = 0, Top = 0, Right = Win.GetSystemMetrics(0), Bottom = Win.GetSystemMetrics(1) };
+        }
+        var (px, py) = NocaGrid.GridPoint(b.W, b.H, normX, normY);
+        return (b, b.Left + px, b.Top + py);
+    }
+
     /// <summary>Clicks a normalized (0..1000, 0..1000) point inside the target window (or primary screen if window == 0).</summary>
-    public async Task<Outcome> ClickAt(nint window, int normX, int normY, bool doubleClick = false, bool rightClick = false, CancellationToken c = default)
+    public Task<Outcome> ClickAt(nint window, int normX, int normY, bool doubleClick = false, bool rightClick = false, CancellationToken c = default) =>
+        ClickAt(window, normX, normY, rightClick ? "right" : "left", doubleClick && !rightClick ? 2 : 1, c);
+
+    /// <summary>Clicks a normalized (0..1000, 0..1000) point with left/right/middle button and count 1..3 (single/double/triple click).</summary>
+    public async Task<Outcome> ClickAt(nint window, int normX, int normY, string button, int count = 1, CancellationToken c = default)
     {
         await One.WaitAsync(c);
         try
         {
-            Box b;
-            if (window != 0)
-            {
-                Guard(window);
-                if (!await Desk.Focus(window, c)) return new(false, "I couldn't bring that window to the front.");
-                if (!Win.GetWindowRect(window, out b) || b.W < 8 || b.H < 8) return new(false, "Could not read window bounds.");
-            }
-            else
-            {
-                b = new Box { Left = 0, Top = 0, Right = Win.GetSystemMetrics(0), Bottom = Win.GetSystemMetrics(1) };
-            }
-            var cx = b.Left + (int)Math.Round(Math.Clamp(normX, 0, 1000) / 1000.0 * b.W);
-            var cy = b.Top + (int)Math.Round(Math.Clamp(normY, 0, 1000) / 1000.0 * b.H);
+            var pt = await ResolvePoint(window, normX, normY, c);
+            if (pt == null) return new(false, window != 0 ? "I couldn't bring that window to the front or read its bounds." : "Could not read screen bounds.");
+            var (_, cx, cy) = pt.Value;
+            var btn = (button ?? "left").Trim().ToLowerInvariant();
+            int clicks = Math.Clamp(count, 1, 3);
             var t = new Target($"point ({normX},{normY})", "point", cx - 12, cy - 12, 24, 24, 1, "vision") { Window = window };
             if (pointer != null) { pointer.Mark("ring", t, null); await Task.Delay(pointer.Move(cx, cy) + 40, c); pointer.Press(); }
-            int vx = Win.GetSystemMetrics(76), vy = Win.GetSystemMetrics(77), vw = Win.GetSystemMetrics(78), vh = Win.GetSystemMetrics(79);
-            var m = new Win.MOUSEINPUT { X = (int)(((cx - vx) * 65536L + vw / 2) / vw), Y = (int)(((cy - vy) * 65536L + vh / 2) / vh), Flags = 0xC001 };
+            var (ax, ay) = ToAbsoluteVirtual(cx, cy);
+            var m = new Win.MOUSEINPUT { X = ax, Y = ay, Flags = 0xC001 };
             Win.INPUT I(uint f) => new() { Type = 0, M = m with { Flags = f } };
-            uint down = rightClick ? 0x0008u : 0x0002u, up = rightClick ? 0x0010u : 0x0004u;
+            var (down, up) = btn switch
+            {
+                "right" => (0x0008u, 0x0010u),
+                "middle" => (0x0020u, 0x0040u),
+                _ => (0x0002u, 0x0004u),
+            };
             Win.SendInput(3, [I(0xC001), I(down), I(up)], Marshal.SizeOf<Win.INPUT>());
-            if (doubleClick && !rightClick) { await Task.Delay(60, c); Win.SendInput(2, [I(down), I(up)], Marshal.SizeOf<Win.INPUT>()); }
+            for (int k = 1; k < clicks; k++)
+            {
+                await Task.Delay(65, c);
+                Win.SendInput(2, [I(down), I(up)], Marshal.SizeOf<Win.INPUT>());
+            }
             await Task.Delay(180, c);
             pointer?.Clear();
             _sight = null;
-            return new(true, $"Clicked at ({normX}, {normY}).", true, new { x = cx, y = cy, normX, normY });
+            return new(true, $"Clicked ({normX}, {normY}) ({btn} x{clicks}).", true, new { x = cx, y = cy, normX, normY, button = btn, count = clicks });
+        }
+        finally { One.Release(); }
+    }
+
+    /// <summary>Moves the mouse smoothly to a normalized (0..1000) point without clicking, to trigger hover menus or previews.</summary>
+    public async Task<Outcome> HoverAt(nint window, int normX, int normY, CancellationToken c = default)
+    {
+        await One.WaitAsync(c);
+        try
+        {
+            var pt = await ResolvePoint(window, normX, normY, c);
+            if (pt == null) return new(false, "I couldn't bring that window to the front.");
+            var (_, cx, cy) = pt.Value;
+            var t = new Target($"hover ({normX},{normY})", "point", cx - 12, cy - 12, 24, 24, 1, "vision") { Window = window };
+            if (pointer != null) { pointer.Mark("ring", t, null); await Task.Delay(pointer.Move(cx, cy) + 20, c); }
+            var (ax, ay) = ToAbsoluteVirtual(cx, cy);
+            Win.SendInput(1, [new Win.INPUT { Type = 0, M = new Win.MOUSEINPUT { X = ax, Y = ay, Flags = 0xC001 } }], Marshal.SizeOf<Win.INPUT>());
+            await Task.Delay(160, c);
+            pointer?.Clear();
+            return new(true, $"Moved pointer to ({normX}, {normY}).", true, new { x = cx, y = cy, normX, normY });
+        }
+        finally { One.Release(); }
+    }
+
+    /// <summary>Smoothly drags the mouse from one normalized (0..1000) coordinate to another (sliders, seek bars, game pieces, window edges).</summary>
+    public async Task<Outcome> DragAt(nint window, int fromX, int fromY, int toX, int toY, string button = "left", int durationMs = 500, CancellationToken c = default)
+    {
+        await One.WaitAsync(c);
+        try
+        {
+            var p1 = await ResolvePoint(window, fromX, fromY, c);
+            var p2 = await ResolvePoint(window, toX, toY, c);
+            if (p1 == null || p2 == null) return new(false, "I couldn't bring that window to the front.");
+            var (_, sx, sy) = p1.Value;
+            var (_, ex, ey) = p2.Value;
+            var btn = (button ?? "left").Trim().ToLowerInvariant();
+            var (down, up) = btn == "right" ? (0x0008u, 0x0010u) : (0x0002u, 0x0004u);
+            var steps = Math.Clamp(durationMs / 25, 8, 32);
+            var stepDelay = Math.Clamp(durationMs / steps, 8, 45);
+
+            var (ax1, ay1) = ToAbsoluteVirtual(sx, sy);
+            Win.SendInput(2, [
+                new Win.INPUT { Type = 0, M = new Win.MOUSEINPUT { X = ax1, Y = ay1, Flags = 0xC001 } },
+                new Win.INPUT { Type = 0, M = new Win.MOUSEINPUT { X = ax1, Y = ay1, Flags = down | 0xC000 } },
+            ], Marshal.SizeOf<Win.INPUT>());
+
+            for (int i = 1; i <= steps; i++)
+            {
+                await Task.Delay(stepDelay, c);
+                int ix = sx + (int)Math.Round((ex - sx) * (i / (double)steps));
+                int iy = sy + (int)Math.Round((ey - sy) * (i / (double)steps));
+                var (aix, aiy) = ToAbsoluteVirtual(ix, iy);
+                Win.SendInput(1, [new Win.INPUT { Type = 0, M = new Win.MOUSEINPUT { X = aix, Y = aiy, Flags = 0xC001 } }], Marshal.SizeOf<Win.INPUT>());
+            }
+
+            var (ax2, ay2) = ToAbsoluteVirtual(ex, ey);
+            Win.SendInput(1, [new Win.INPUT { Type = 0, M = new Win.MOUSEINPUT { X = ax2, Y = ay2, Flags = up | 0xC000 } }], Marshal.SizeOf<Win.INPUT>());
+            await Task.Delay(180, c);
+            _sight = null;
+            return new(true, $"Dragged from ({fromX}, {fromY}) to ({toX}, {toY}).", true, new { fromX, fromY, toX, toY });
+        }
+        finally { One.Release(); }
+    }
+
+    /// <summary>Positions the mouse at normalized (0..1000) and scrolls vertically or horizontally.</summary>
+    public async Task<Outcome> ScrollAt(nint window, int normX, int normY, string direction, int amount = 5, CancellationToken c = default)
+    {
+        await One.WaitAsync(c);
+        try
+        {
+            var pt = await ResolvePoint(window, normX, normY, c);
+            if (pt == null) return new(false, "I couldn't bring that window to the front.");
+            var (_, cx, cy) = pt.Value;
+            var dir = (direction ?? "down").Trim().ToLowerInvariant();
+            int ticks = Math.Clamp(amount, 1, 25);
+            int delta = dir is "up" or "right" ? 120 * ticks : -120 * ticks;
+            uint wheelFlag = dir is "left" or "right" ? 0x1000u : 0x0800u; // MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL
+            var (ax, ay) = ToAbsoluteVirtual(cx, cy);
+            Win.SendInput(2, [
+                new Win.INPUT { Type = 0, M = new Win.MOUSEINPUT { X = ax, Y = ay, Flags = 0xC001 } },
+                new Win.INPUT { Type = 0, M = new Win.MOUSEINPUT { X = ax, Y = ay, Data = unchecked((uint)delta), Flags = wheelFlag } },
+            ], Marshal.SizeOf<Win.INPUT>());
+            await Task.Delay(180, c);
+            _sight = null;
+            return new(true, $"Scrolled {dir} ({ticks} notches) at ({normX}, {normY}).", true, new { normX, normY, dir, ticks });
         }
         finally { One.Release(); }
     }

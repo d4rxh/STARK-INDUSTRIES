@@ -386,7 +386,8 @@ public sealed partial class Assistant(Kernel k)
         - Use `browser_open` when asked to open a site in a specific browser (e.g. Edge, Chrome, Brave) such as "open Edge and open YouTube".
         - Use `browser_tabs` for ANY tab action: `close_others` for "close all tabs except this one" / "close other tabs", `close_tab` (only the current or named tab), `switch`, `list`, `new_tab`, `reopen_closed`. Never press Ctrl+W on the kept tab!
         - Use `youtube_control` to play, pause, search_play, forward/rewind, or seek to a timestamp (e.g. "15 min", "15:00") on YouTube.
-        - Use `vision_look` to see the real pixels of any window or game (like Ludo, video players, canvas apps) and get normalized [x, y] (0..1000) coordinates, `click_at` to click those coordinates, `wait_seconds` to wait for animations (e.g. dice roll), and `keys_press` for shortcuts.
+        - Use `vision_look` to capture the window with an overlaid 0..1000 coordinate grid and get exact [x, y] targets; use `zoom_look` when elements/buttons/tabs are tiny so you get enlarged sub-grid precision automatically mapped back to 0..1000.
+        - Use `click_at` (supports left/right/middle button and count 1..3), `drag_at` (sliders, timeline scrubbing, dragging items/tokens), `hover_at`, `scroll_at`, `wait_seconds`, and `keys_press`. Always check whether the screen visually changed after an action and verify before claiming done.
         - For games like Ludo ("play your turn"): call `vision_look` on the game window -> locate dice -> `click_at` the dice -> `wait_seconds(2)` -> `vision_look` to see the dice number & movable tokens -> `click_at` the best token!
         - Also use `window_list`, `screen_look`, `press`, `type_text`, `scroll`, `app_open`, `file_find`, `remind`. Never say you can't see the screen, can't control the browser, or can't play a turn.
         When the owner clearly asks you to open an app/website, click/press something, type, scroll, control YouTube, manage browser tabs, or play a game turn, act immediately with the right tool — do NOT ask for confirmation first unless the tool specifically requires approval for sending/paying/deleting/publishing. If a request has several parts, do them in order and check each result before the next.
@@ -460,6 +461,9 @@ public sealed class Run
     /// <summary>The window this request is about: the one just opened, or the one last looked at.</summary>
     public nint Window; public DateTime WindowAt;
     public void On(nint h) { Window = h; WindowAt = DateTime.UtcNow; }
+    /// <summary>Latest raw screenshot from vision_look so zoom_look can crop without recapturing unless needed.</summary>
+    public byte[]? LastRawPng; public nint LastCaptureWindow; public Jarvis.Hands.Box LastCaptureBounds;
+    public void SetCapture(nint h, byte[] rawPng, Jarvis.Hands.Box bounds) { LastCaptureWindow = h; LastRawPng = rawPng; LastCaptureBounds = bounds; }
     /// <summary>Something other than the window in front was read, such as a page or a mail, so nothing may be pressed on the strength of it.</summary>
     public bool Foreign; public int Presses;
     public bool Tainted, Private; public int Verified, Failed; public string? Why; readonly HashSet<string> _given = new(StringComparer.OrdinalIgnoreCase);

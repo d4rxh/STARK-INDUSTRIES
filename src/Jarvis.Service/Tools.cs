@@ -16,12 +16,12 @@ public static class Tools
     public static bool Outside(string tool) => Strangers.Contains(tool);
     public static string Doing(string tool) => tool switch
     {
-        "web_read" => "Reading a page", "news_search" => "Checking the news", "look_up" => "Looking it up", "github_search" => "Searching GitHub", "app_open" => "Opening an app", "page_open" => "Opening a page", "browser_open" => "Opening in browser", "browser_tabs" => "Managing browser tabs", "youtube_control" => "Controlling YouTube", "press" => "Pressing it", "click_at" => "Clicking on screen", "keys_press" => "Pressing keys", "type_text" => "Typing", "screen_look" => "Looking at the screen", "vision_look" => "Inspecting screen visually", "wait_seconds" => "Waiting", "window_list" => "Checking open windows", "scroll" => "Scrolling", "plan_read" => "Checking your plan", "task_add" or "task_set" => "Updating your tasks",
+        "web_read" => "Reading a page", "news_search" => "Checking the news", "look_up" => "Looking it up", "github_search" => "Searching GitHub", "app_open" => "Opening an app", "page_open" => "Opening a page", "browser_open" => "Opening in browser", "browser_tabs" => "Managing browser tabs", "youtube_control" => "Controlling YouTube", "press" => "Pressing it", "click_at" => "Clicking on screen", "drag_at" => "Dragging on screen", "hover_at" => "Hovering pointer", "scroll_at" => "Scrolling at point", "keys_press" => "Pressing keys", "type_text" => "Typing", "screen_look" => "Looking at the screen", "vision_look" => "Inspecting screen grid", "zoom_look" => "Zooming into region", "noca_task" => "Running NOCA agent", "wait_seconds" => "Waiting", "window_list" => "Checking open windows", "scroll" => "Scrolling", "plan_read" => "Checking your plan", "task_add" or "task_set" => "Updating your tasks",
         "memory_search" => "Remembering", "memory_save" => "Saving that", "mail_search" or "mail_read" => "Reading your mail", "mail_draft" => "Writing a draft", "calendar_read" => "Checking your calendar", "chat_search" or "chat_read" => "Looking through earlier conversations", "show" => "Putting it on screen", "videos_latest" => "Checking the channel", "media" => "Using the player", "volume" => "Changing the volume", "window" => "Arranging windows", "file_find" => "Looking for the file", "file_open" => "Opening a file", "remind" => "Setting a reminder", "weather" => "Checking the weather", "video_plan" => "Planning the video", _ => "Working on it",
     };
 
     /// <summary>Tools that do something to a window, so they are judged by what the owner said.</summary>
-    public static bool Acts(string tool) => tool is "press" or "type_text" or "window" or "click_at" or "keys_press" or "youtube_control" or "browser_tabs";
+    public static bool Acts(string tool) => tool is "press" or "type_text" or "window" or "click_at" or "drag_at" or "hover_at" or "scroll_at" or "keys_press" or "youtube_control" or "browser_tabs" or "noca_task";
 
     /// <summary>What another assistant on this PC may use, once the owner turned that on. No input, no pages, no mail.</summary>
     static readonly HashSet<string> ForAgents = ["plan_read", "task_add", "task_set", "memory_search", "memory_save", "chat_search", "chat_read", "calendar_read"];
@@ -132,41 +132,128 @@ public static class Tools
                 var wins = Desk.All().Where(w => !Desk.Own.Contains(w.Pid)).Select(w => $"{Desk.Name(w)} ({w.App}): \"{w.Title}\"" + (w.Minimized ? " [minimized]" : "")).ToList();
                 return Task.FromResult(wins.Count == 0 ? "No open windows." : string.Join("\n", wins));
             }),
-            new("vision_look", "Take a real screenshot of the active window or named app (such as a game like Ludo, browser, or video player) and analyze it visually with Vision AI, returning exact 0..1000 normalized [x, y] coordinates for buttons, dice, game tokens, video thumbnails, or anything visible in pixels. Use this whenever screen_look lacks buttons or when playing visual games like Ludo.", Obj(new { app = S("optional app/window name"), question = S("what to look for and locate coordinates for, e.g. 'Where is the dice and my movable Ludo tokens? Return [x,y] 0..1000 coordinates.'") }), async (e, c) =>
+            new("vision_look", "Take a real screenshot of the active window or named app WITH a drawn 0..1000 cyan/amber coordinate grid and cursor reticle, then analyze it visually with Vision AI to return exact [x, y] coordinates for buttons, dice, game tokens, close icons, sliders, or video thumbnails. Follow up with zoom_look if small targets need zoomed precision.", Obj(new { app = S("optional app/window name"), question = S("what to look for and locate coordinates for, e.g. 'Where is the dice and my movable Ludo tokens? Return [x,y] 0..1000 coordinates.'") }), async (e, c) =>
             {
                 var f = Where(e);
                 var h = f?.Handle ?? 0;
                 if (f != null) { if (Down(f) is { } no) return no; await Desk.Focus(f.Handle, c); run.On(f.Handle); }
-                var (png, bounds) = await Ocr.CapturePng(h, 1440, c);
-                var q = e.Str("question") ?? "Describe what is currently visible on this window/screen and list key interactive elements (buttons, dice, tokens, links, fields) with their approximate [x, y] coordinates in a 0..1000 normalized grid (x=0 left, x=1000 right, y=0 top, y=1000 bottom).";
+                var (gridPng, rawPng, bounds, _, curX, curY) = await Ocr.CaptureAnnotatedPng(h, 1440, annotateGrid: true, c);
+                run.SetCapture(h, rawPng, bounds);
+                var q = e.Str("question") ?? "Describe what is visible and list key interactive targets (buttons, close tabs, links, dice, tokens, inputs) with exact [x, y] coordinates using the 0..1000 cyan/amber grid lines drawn on the image.";
                 try
                 {
-                    var analysis = await k.Cortex.See(png, q + "\nAlways give exact [x, y] coordinates in 0..1000 normalized space for any clickable item mentioned.", run.Private, c);
+                    var analysis = await k.Cortex.See(gridPng, q + "\nUse the numbered 0..1000 coordinate grid lines drawn on the image and give exact [x, y] coordinates for every interactive target.", run.Private, c);
                     run.Tainted = run.Private = true;
-                    return $"[Visual analysis of {(f != null ? Desk.Name(f) + " - " + f.Title : "screen")} ({bounds.W}x{bounds.H}), 0..1000 coordinate grid]\n{analysis}";
+                    var curInfo = curX is { } cx && curY is { } cy ? $", cursor at [{cx:0},{cy:0}]" : "";
+                    return $"[NOCA 0..1000 grid capture of {(f != null ? Desk.Name(f) + " - " + f.Title : "screen")} ({bounds.W}x{bounds.H}{curInfo})]\n{analysis}";
                 }
                 catch (Exception ex) when (h != 0)
                 {
-                    // Fallback to UIA + OCR if current model doesn't support images
                     var seen = Seen(await k.Hands.Look(h, c, true, true));
                     return $"[Vision model unavailable ({ex.Message}); fell back to UIA+OCR]\n{seen}";
                 }
             }),
-            new("click_at", "Click at normalized (x, y) coordinates (0..1000) inside an open window (or screen). Use coordinates returned by vision_look for games like Ludo (dice, tokens), canvas apps, or video players.", Obj(new { x = new { type = "integer", description = "horizontal coordinate 0..1000" }, y = new { type = "integer", description = "vertical coordinate 0..1000" }, app = S("optional app/window name"), double_click = new { type = "boolean" }, right_click = new { type = "boolean" } }, "x", "y"), async (e, c) =>
+            new("zoom_look", "Crop and enlarge a region (x, y, width, height in 0..1000 grid units) from the latest screenshot, draw a fine local 0..1000 sub-grid, ask Vision AI to pinpoint small UI elements (tiny close icons, tab bars, sliders, small text/tokens), and automatically map coordinates back to global 0..1000 space for click_at.", Obj(new { x = new { type = "number", description = "left edge 0..999" }, y = new { type = "number", description = "top edge 0..999" }, width = new { type = "number", description = "box width 1..1000" }, height = new { type = "number", description = "box height 1..1000" }, question = S("what exact tiny button/target to locate inside this zoomed region"), app = S("optional app/window name") }, "x", "y", "width", "height"), async (e, c) =>
+            {
+                var f = Where(e);
+                var h = f?.Handle ?? run.LastCaptureWindow;
+                if (f != null && Down(f) is { } no) return no;
+                byte[]? raw = run.LastRawPng != null && (h == 0 || h == run.LastCaptureWindow) ? run.LastRawPng : null;
+                Jarvis.Hands.Box bounds = run.LastCaptureBounds;
+                if (raw == null)
+                {
+                    if (f != null) { await Desk.Focus(f.Handle, c); run.On(f.Handle); }
+                    var cap = await Ocr.CaptureAnnotatedPng(f?.Handle ?? 0, 1440, annotateGrid: false, c);
+                    raw = cap.RawPng; bounds = cap.Bounds;
+                    run.SetCapture(f?.Handle ?? 0, raw, bounds);
+                }
+                var gx = e.Num("x") ?? 0; var gy = e.Num("y") ?? 0;
+                var gw = e.Num("width") ?? 300; var gh = e.Num("height") ?? 300;
+                var crop = await NocaGrid.CropAnnotatedPngAsync(raw, gx, gy, gw, gh, 1024, c);
+                var q = e.Str("question") ?? "Locate the exact center [x, y] on this zoomed 0..1000 sub-grid for each clickable element visible here.";
+                var analysis = await k.Cortex.See(crop.ZoomGridPng, q + "\nReturn exact [x, y] coordinates read from the zoomed 0..1000 grid lines on THIS image.", run.Private, c);
+                run.Tainted = run.Private = true;
+                var mapped = System.Text.RegularExpressions.Regex.Matches(analysis, @"[\[\(]\s*(\d{1,4})\s*,\s*(\d{1,4})\s*[\]\)]")
+                    .Select(m => (zx: int.Parse(m.Groups[1].Value), zy: int.Parse(m.Groups[2].Value)))
+                    .Where(p => p.zx <= 1000 && p.zy <= 1000)
+                    .Take(8)
+                    .Select(p =>
+                    {
+                        var (ox, oy) = NocaGrid.MapBack(crop.OriginX, crop.OriginY, crop.ScaleX, crop.ScaleY, p.zx, p.zy);
+                        return $"sub[{p.zx},{p.zy}] -> global[{ox},{oy}]";
+                    }).ToList();
+                var mapLine = mapped.Count > 0 ? "\nMapped global 0..1000 coordinates for click_at: " + string.Join(" | ", mapped) : "";
+                return $"[Zoom crop ({gx:0},{gy:0} +{gw:0}x{gh:0}) mapping origin=({crop.OriginX:0.0},{crop.OriginY:0.0}) scale=({crop.ScaleX:0.0},{crop.ScaleY:0.0})]\n{analysis}{mapLine}";
+            }),
+            new("click_at", "Click at normalized (x, y) coordinates (0..1000) inside an open window (or screen). Supports left/right/middle button and single/double/triple click, and reports post-click visual change.", Obj(new { x = new { type = "integer", description = "horizontal coordinate 0..1000" }, y = new { type = "integer", description = "vertical coordinate 0..1000" }, app = S("optional app/window name"), button = new { type = "string", @enum = new[] { "left", "right", "middle" } }, count = new { type = "integer", description = "1=single, 2=double, 3=triple" }, double_click = new { type = "boolean" }, right_click = new { type = "boolean" } }, "x", "y"), async (e, c) =>
             {
                 var f = Where(e);
                 if (f == null && e.Str("app") is { Length: > 0 }) return Absent(e);
                 if (Down(f) is { } no) return no;
                 var nx = (int)Math.Clamp(e.Num("x") ?? 500, 0, 1000);
                 var ny = (int)Math.Clamp(e.Num("y") ?? 500, 0, 1000);
-                var dbl = e.Bool("double_click") == true;
-                var rgt = e.Bool("right_click") == true;
+                var btn = e.Str("button") ?? (e.Bool("right_click") == true ? "right" : "left");
+                var cnt = (int)(e.Num("count") ?? (e.Bool("double_click") == true && btn == "left" ? 2 : 1));
                 var app = f == null ? "screen" : Desk.Name(f);
                 var h = f?.Handle ?? 0;
                 if (h != 0) run.On(h);
                 run.Presses++;
                 var named = !run.Foreign && run.Presses <= 25;
-                return await Act("input.act", new { app, x = nx, y = ny }, $"Click ({nx},{ny}) in {app}", t => k.Hands.ClickAt(h, nx, ny, dbl, rgt, t), c, named: named);
+                var beforeSig = Ocr.SampleSignature(h);
+                var res = await Act("input.act", new { app, x = nx, y = ny, button = btn, count = cnt }, $"Click ({nx},{ny}) in {app}", t => k.Hands.ClickAt(h, nx, ny, btn, cnt, t), c, named: named);
+                if (res.StartsWith("NOT DONE") || res.StartsWith("Waiting")) return res;
+                var diff = NocaGrid.DiffPercent(beforeSig, Ocr.SampleSignature(h));
+                var active = Desk.Working() is { } w ? $" Active window: “{w.Title}”." : "";
+                var delta = diff < 0 ? "" : diff >= 0.8 ? $" Visual change: {diff:0.0}%." : " Note: no visible screen change detected at target yet.";
+                return res + active + delta;
+            }),
+            new("drag_at", "Drag mouse smoothly from (from_x, from_y) to (to_x, to_y) in normalized 0..1000 coordinates (sliders, YouTube timeline scrubbing, scrollbars, dragging tokens/windows).", Obj(new { from_x = new { type = "integer" }, from_y = new { type = "integer" }, to_x = new { type = "integer" }, to_y = new { type = "integer" }, app = S("optional app/window name"), button = new { type = "string", @enum = new[] { "left", "right" } }, duration_ms = new { type = "integer" } }, "from_x", "from_y", "to_x", "to_y"), async (e, c) =>
+            {
+                var f = Where(e);
+                if (f == null && e.Str("app") is { Length: > 0 }) return Absent(e);
+                if (Down(f) is { } no) return no;
+                var fx = (int)Math.Clamp(e.Num("from_x") ?? 500, 0, 1000);
+                var fy = (int)Math.Clamp(e.Num("from_y") ?? 500, 0, 1000);
+                var tx = (int)Math.Clamp(e.Num("to_x") ?? 500, 0, 1000);
+                var ty = (int)Math.Clamp(e.Num("to_y") ?? 500, 0, 1000);
+                var btn = e.Str("button") ?? "left";
+                var dur = (int)Math.Clamp(e.Num("duration_ms") ?? 500, 100, 3000);
+                var h = f?.Handle ?? 0; if (h != 0) run.On(h);
+                run.Presses++;
+                var app = f == null ? "screen" : Desk.Name(f);
+                var beforeSig = Ocr.SampleSignature(h);
+                var res = await Act("input.act", new { app, from = new { fx, fy }, to = new { tx, ty } }, $"Drag ({fx},{fy})->({tx},{ty}) in {app}", t => k.Hands.DragAt(h, fx, fy, tx, ty, btn, dur, t), c, named: !run.Foreign && run.Presses <= 25);
+                if (res.StartsWith("NOT DONE") || res.StartsWith("Waiting")) return res;
+                var diff = NocaGrid.DiffPercent(beforeSig, Ocr.SampleSignature(h));
+                return res + (diff >= 0.8 ? $" Visual change: {diff:0.0}%." : diff >= 0 ? " Note: no visible screen change detected." : "");
+            }),
+            new("hover_at", "Move pointer to normalized (x, y) (0..1000) without clicking, to open hover menus or show tooltips/scrub previews.", Obj(new { x = new { type = "integer" }, y = new { type = "integer" }, app = S("optional app/window name") }, "x", "y"), async (e, c) =>
+            {
+                var f = Where(e);
+                if (f == null && e.Str("app") is { Length: > 0 }) return Absent(e);
+                if (Down(f) is { } no) return no;
+                var nx = (int)Math.Clamp(e.Num("x") ?? 500, 0, 1000);
+                var ny = (int)Math.Clamp(e.Num("y") ?? 500, 0, 1000);
+                var h = f?.Handle ?? 0; if (h != 0) run.On(h);
+                var app = f == null ? "screen" : Desk.Name(f);
+                return await Act("input.act", new { app, hover = new { nx, ny } }, $"Hover ({nx},{ny}) in {app}", t => k.Hands.HoverAt(h, nx, ny, t), c, named: !run.Foreign);
+            }),
+            new("scroll_at", "Scroll up, down, left, or right at normalized (x, y) (0..1000) inside a pane, timeline, or web page.", Obj(new { x = new { type = "integer" }, y = new { type = "integer" }, direction = new { type = "string", @enum = new[] { "up", "down", "left", "right" } }, amount = new { type = "integer", description = "wheel notches 1..20 (default 5)" }, app = S("optional app/window name") }, "direction"), async (e, c) =>
+            {
+                var f = Where(e);
+                if (f == null && e.Str("app") is { Length: > 0 }) return Absent(e);
+                if (Down(f) is { } no) return no;
+                var nx = (int)Math.Clamp(e.Num("x") ?? 500, 0, 1000);
+                var ny = (int)Math.Clamp(e.Num("y") ?? 500, 0, 1000);
+                var dir = e.Str("direction") ?? "down";
+                var amt = (int)Math.Clamp(e.Num("amount") ?? 5, 1, 20);
+                var h = f?.Handle ?? 0; if (h != 0) run.On(h);
+                var app = f == null ? "screen" : Desk.Name(f);
+                var beforeSig = Ocr.SampleSignature(h);
+                var res = await Act("view.scroll", new { app, x = nx, y = ny, dir, amt }, $"Scroll {dir} at ({nx},{ny}) in {app}", t => k.Hands.ScrollAt(h, nx, ny, dir, amt, t), c, named: !run.Foreign);
+                if (res.StartsWith("NOT DONE") || res.StartsWith("Waiting")) return res;
+                var diff = NocaGrid.DiffPercent(beforeSig, Ocr.SampleSignature(h));
+                return res + (diff >= 0.8 ? $" Visual change: {diff:0.0}%." : "");
             }),
             new("keys_press", "Press a key or shortcut in an open window, such as 'space', 'enter', 'k', 'f', 'escape', 'ctrl+t', 'ctrl+l', 'left', 'right', 'up', 'down'.", Obj(new { combo = S("key or shortcut like 'space', 'k', 'ctrl+l', 'enter'"), app = S("optional app/window name") }, "combo"), (e, c) =>
             {
@@ -244,6 +331,19 @@ public static class Tools
                 show(new Scene("research", [new Headline(Need(e, "title")), body], e.Str("source"), 30).Checked(Paths.In("media"))); return Task.FromResult("It will appear with your answer.");
             }),
         };
+        if (NocaBridge.Available(k.Settings))
+        {
+            list.Add(new("noca_task", "Delegate a multi-step desktop, browser, or terminal workflow to the local NVIDIA Open Computer Agent (NOCA) CLI when configured for isolated/VM execution.", Obj(new { query = S("complete objective for NOCA"), mode = new { type = "string", @enum = new[] { "sequential", "parallel" } } }, "query"), async (e, c) =>
+            {
+                var query = Need(e, "query");
+                var mode = e.Str("mode") ?? "sequential";
+                return await Act("shell.run", new { tool = "noca", query, mode }, $"Run NOCA: {(query.Length > 60 ? query[..60] + "…" : query)}", async t =>
+                {
+                    var outText = await NocaBridge.RunAsync(k.Settings, query, mode, t);
+                    return new Outcome(!outText.StartsWith("NOCA exited"), outText, true);
+                }, c, named: !run.Foreign);
+            }));
+        }
         // Connected accounts add their own tools; without a connection they simply don't exist.
         list.AddRange(k.MoreTools.Where(t => t.Ready?.Invoke() != false).Select(t => t with { Run = async (e, c) => { run.Private = true; var r = await t.Run(e, c); return Outside(t.Name) ? Wrap(t.Name, r) : r; } }));
         return list;

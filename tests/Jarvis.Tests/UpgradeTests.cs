@@ -339,4 +339,52 @@ public sealed class UpgradeTests : IDisposable
         var d = k.Guardian.Evaluate(new("input.act", new { app = "msedge" }, Origin.Model, "spoken", "Click", Tainted: false, Named: false));
         Assert.Equal(Jarvis.Core.Guardian.Verdict.Allow, d.Verdict);
     }
+
+    [Fact]
+    public async Task NocaGrid_maps_points_crops_subgrid_and_detects_visual_diff()
+    {
+        // 0..1000 boundary mapping never overshoots outside [0, width-1]
+        var (px0, py0) = NocaGrid.GridPoint(1920, 1080, 0, 0);
+        var (pxMax, pyMax) = NocaGrid.GridPoint(1920, 1080, 1000, 1000);
+        Assert.Equal((0, 0), (px0, py0));
+        Assert.Equal((1919, 1079), (pxMax, pyMax));
+
+        // Annotate synthetic 400x300 dark BGRA frame with 0..1000 grid + cursor reticle
+        var bgra = new byte[400 * 300 * 4];
+        var sigA = NocaGrid.ComputeSignature(bgra, 400, 300);
+        var bgraB = new byte[400 * 300 * 4];
+        Array.Fill(bgraB, (byte)200);
+        Assert.Equal(0.0, NocaGrid.DiffPercent(sigA, NocaGrid.ComputeSignature(bgra, 400, 300)));
+        Assert.Equal(100.0, NocaGrid.DiffPercent(sigA, NocaGrid.ComputeSignature(bgraB, 400, 300)));
+
+        NocaGrid.AnnotateBgra(bgra, 400, 300, 500, 500);
+        Assert.Contains(bgra, b => b > 100); // Grid/rulers/cursor pixels drawn
+
+        // Encode raw -> crop [200, 400] (+200x200) -> verify sub-grid PNG & global coordinate back-mapping
+        var rawBgra = new byte[400 * 300 * 4];
+        var rawPng = await NocaGrid.EncodeBgraToPngAsync(rawBgra, 400, 300);
+        var crop = await NocaGrid.CropAnnotatedPngAsync(rawPng, 200, 400, 200, 200, 512);
+        Assert.True(crop.ZoomGridPng.Length > 100);
+        var (origX, origY) = NocaGrid.MapBack(crop.OriginX, crop.OriginY, crop.ScaleX, crop.ScaleY, 500, 500);
+        Assert.InRange(origX, 298, 302);
+        Assert.InRange(origY, 498, 502);
+    }
+
+    [Fact]
+    public void Tools_include_noca_computer_use_primitives_and_conditional_bridge()
+    {
+        var toolsWithoutNoca = Tools.For(k, k.Assistant, "test", "en", new Run(), (_, _) => { }, _ => { });
+        Assert.Contains(toolsWithoutNoca, t => t.Name == "zoom_look");
+        Assert.Contains(toolsWithoutNoca, t => t.Name == "drag_at");
+        Assert.Contains(toolsWithoutNoca, t => t.Name == "hover_at");
+        Assert.Contains(toolsWithoutNoca, t => t.Name == "scroll_at");
+        Assert.DoesNotContain(toolsWithoutNoca, t => t.Name == "noca_task");
+
+        k.Settings.Set("noca.command", "wsl noca", Origin.Owner);
+        var toolsWithNoca = Tools.For(k, k.Assistant, "test", "en", new Run(), (_, _) => { }, _ => { });
+        Assert.Contains(toolsWithNoca, t => t.Name == "noca_task");
+        var split = NocaBridge.SplitCommand("wsl noca --profile fast");
+        Assert.Equal("wsl", split.Exe);
+        Assert.Equal(["noca", "--profile", "fast"], split.Args);
+    }
 }

@@ -283,4 +283,46 @@ public sealed class UpgradeTests : IDisposable
         await second;
         Assert.True(spk.Cuts > 0);
     }
+
+    [Theory]
+    [InlineData("close all tab except this one", "op_others", null)]
+    [InlineData("close all tabs except this one", "op_others", null)]
+    [InlineData("close other tabs", "op_others", null)]
+    [InlineData("is tab ko chhodke baaki sab tabs band karo", "op_others", null)]
+    [InlineData("switch to youtube tab", "op_switch", "youtube")]
+    [InlineData("reopen closed tab", "op_reopen", null)]
+    [InlineData("list open tabs", "op_list", null)]
+    [InlineData("close the github tab", "op_close", "github")]
+    public void Router_understands_close_other_tabs_and_browser_tab_commands(string phrase, string expectedGroup, string? expectedTarget)
+    {
+        var intent = Router.Read(phrase);
+        Assert.NotNull(intent);
+        Assert.Equal("browser.tabs", intent!.Name);
+        Assert.NotNull(intent[expectedGroup]);
+        if (expectedTarget != null) Assert.Equal(expectedTarget, intent["target"]);
+    }
+
+    [Fact]
+    public void Tools_include_browser_tabs_tool()
+    {
+        var tools = Tools.For(k, k.Assistant, "test", "en", new Run(), (_, _) => { }, _ => { });
+        Assert.Contains(tools, t => t.Name == "browser_tabs");
+        Assert.True(Tools.Acts("browser_tabs"));
+    }
+
+    [Fact]
+    public void Ended_while_thinking_does_not_interrupt_or_spawn_duplicate_turn()
+    {
+        var mic = new FakeMic();
+        var spk = new FakeSpeaker();
+        using var conv = new Conversation(k, mic, spk);
+        var t = typeof(Conversation);
+        t.GetProperty("State")!.SetValue(conv, Talk.Thinking);
+        t.GetField("_busy", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(conv, true);
+
+        t.GetMethod("Began", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(conv, null);
+        t.GetMethod("Ended", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(conv, [new float[1600]]);
+
+        Assert.Equal(Talk.Thinking, conv.State);
+    }
 }

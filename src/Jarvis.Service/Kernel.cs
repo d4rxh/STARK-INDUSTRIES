@@ -16,6 +16,7 @@ public interface IVoice
     void Hush();
     Task Listen();
     object Status();
+    bool Busy => false;
     /// <summary>Talks through the open explainer window, from one place to the end, pointing as it goes.</summary>
     Task Tour((int Tab, int Card) from, string lang) => Task.CompletedTask;
     /// <summary>Lets go of the offline voice and hearing, so their files can be changed.</summary>
@@ -102,7 +103,7 @@ public sealed class Kernel : IDisposable
     /// <summary>Speech the owner didn't ask for. It exists only if the attention gate agrees, and is remembered either way.</summary>
     public async Task Offer(string key, Severity severity, string text, Scene? scene, string sound = "reveal", TimeSpan? again = null, bool routine = false)
     {
-        if (Clock.Now < TalkingUntil) return; // it will be offered again
+        if (Clock.Now < TalkingUntil || Voice?.Busy == true) return; // it will be offered again when quiet
         var (speak, show, why) = Attention.Allow(key, severity, Presence, again, routine);
         Events.Publish("attention.decided", new { key, severity, speak, show, why });
         if (!speak && !show) return;

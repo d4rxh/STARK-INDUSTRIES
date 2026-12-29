@@ -35,11 +35,12 @@ public sealed class Conversation : IVoice, IDisposable
     readonly SemaphoreSlim _mouth = new(1), _door = new(1), _wakeGate = new(1);
     readonly Timer _tick;
 
+    static readonly float[] QuietFrame = new float[Mic.Frame];
     DateTime _again;
     int _tries;
     DateTime _until, _rest, _wokeAt, _speechAt, _heardAt, _spokeUntil, _bargeAt;
     string _said = "", _heard = "", _why = "", _speakingText = "";
-    volatile bool _wake, _wokenNow, _replying, _busy, _gone;
+    volatile bool _wake, _wokenNow, _replying, _busy, _gone, _resetEars;
     float _echo, _lastRms, _wakePeakRms;
     int _loudSpeakingFrames;
     long _speechGen;
@@ -50,6 +51,7 @@ public sealed class Conversation : IVoice, IDisposable
     long _levelAt;
 
     public Talk State { get; private set; } = Talk.Off;
+    public bool Busy => State is Talk.Listening or Talk.Thinking or Talk.Speaking;
     public string Provider => _live?.Open == true ? "gemini-live" : "local";
 
     public Conversation(Kernel kernel, IMic? mic = null, ISpeaker? speaker = null, string? endpoint = null)
@@ -153,6 +155,7 @@ public sealed class Conversation : IVoice, IDisposable
         foreach (var f in _frames.GetConsumingEnumerable())
             try
             {
+                if (_resetEars) { _resetEars = false; _ears?.Reset(); }
                 var rms = 0f;
                 for (int i = 0; i < f.Length; i++) rms += f[i] * f[i];
                 rms = MathF.Sqrt(rms / f.Length);
@@ -192,11 +195,19 @@ public sealed class Conversation : IVoice, IDisposable
                 _past.Enqueue(f);
                 while (_past.Count > 1.8 * Mic.Rate / Mic.Frame) _past.Dequeue();
 
-                // Without hardware AEC, pause local Sherpa KWS while JARVIS speaks so it never self-interrupts on its own speaker syllables
-                _ears?.EnableWake(_wake && (hasAec || State != Talk.Speaking));
-                _ears?.Hear(f);
+                // Without hardware AEC, gate Silero VAD & Sherpa KWS while JARVIS is speaking (plus speaker reverb tail) so JARVIS never hears or interrupts itself
+                var echoActive = !hasAec && (State == Talk.Speaking || DateTime.UtcNow < _spokeUntil);
+                if (_live?.Open != true && !echoActive)
+                {
+                    _ears?.EnableWake(_wake);
+                    _ears?.Hear(f);
+                }
+                else
+                {
+                    _ears?.EnableWake(false);
+                }
 
-                // Feed OpenWakeWord ("Hey Jarvis" / "Hello Jarvis") continuously in Waiting (and in Speaking when high confidence)
+                // Feed OpenWakeWord ("Hey Jarvis" / "Hello Jarvis") continuously in Waiting (and in Speaking only when confident)
                 if (_wake && _bridge.Available && State is Talk.Waiting or Talk.Speaking)
                 {
                     if (_wakeChunk.Count < 16000)
@@ -213,7 +224,7 @@ public sealed class Conversation : IVoice, IDisposable
                         var skipOwnName = State == Talk.Speaking && !hasAec && _speakingText.Contains("jarvis", StringComparison.OrdinalIgnoreCase);
                         if (!skipOwnName && (peak > 0.006f || _ears?.Hearing == true))
                         {
-                            var speakThresh = hasAec ? 0.36f : 0.50f;
+                            var speakThresh = hasAec ? 0.36f : 0.56f;
                             var thresh = State == Talk.Speaking ? speakThresh : 0.32f;
                             _ = Task.Run(async () =>
                             {
@@ -235,7 +246,9 @@ public sealed class Conversation : IVoice, IDisposable
                 {
                     var held = Interlocked.Exchange(ref _held, null) ?? [];
                     if (held.Count == 0 || held[^1] != f) held.Add(f);
-                    foreach (var x in held) _ = l.Hear(x).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    // Suppress speaker bleed into Gemini Live when hardware AEC/headphones are absent so Live doesn't self-interrupt
+                    var suppressLiveEcho = !hasAec && (State == Talk.Speaking || DateTime.UtcNow < _spokeUntil) && rms <= Math.Max(0.18f, _echo * 2.4f);
+                    foreach (var x in held) _ = l.Hear(suppressLiveEcho ? QuietFrame : x).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                 }
                 else if (_held is { } h && (h.Count == 0 || h[^1] != f))
                 {
@@ -259,7 +272,7 @@ public sealed class Conversation : IVoice, IDisposable
         Log.Info($"barge-in ({reason})");
         if (_out is Speaker sp) sp.Duck = false;
         Hush();
-        _ears?.Reset();
+        _resetEars = true;
         _wakeChunk.Clear();
         _wakePeakRms = 0f;
         _early?.Cts.Cancel();
@@ -300,7 +313,6 @@ public sealed class Conversation : IVoice, IDisposable
     void Began()
     {
         _speechAt = DateTime.UtcNow;
-        if (State == Talk.Thinking && _busy) { _turn.Cancel(); return; }
         if (State != Talk.Speaking) return;
         // Immediate barge-in only when hardware AEC/headphones are active, or loud close speech clearly above speaker envelope
         if (_mic.Echo || k.Settings.Flag("voice.headphones") || _lastRms > Math.Max(0.18f, _echo * 2.8f))
@@ -337,7 +349,7 @@ public sealed class Conversation : IVoice, IDisposable
                 _ = Task.Run(() => CheckInterruptUtterance(s));
             return;
         }
-        if (State is not (Talk.Listening or Talk.Thinking)) { _early = null; return; }
+        if (State != Talk.Listening) { _early = null; return; }
         var g = _early;
         _early = null;
         _ = Task.Run(() => Turn(s, g?.Text));
@@ -593,6 +605,7 @@ public sealed class Conversation : IVoice, IDisposable
 
                     await foreach (var s in v.Speak(text, lang, c.Token))
                     {
+                        if (c.Token.IsCancellationRequested || myGen != Volatile.Read(ref _speechGen)) { _out.Cut(); break; }
                         if (!started)
                         {
                             started = true;
@@ -601,7 +614,7 @@ public sealed class Conversation : IVoice, IDisposable
                         }
                         _out.Play(s);
                     }
-                    if (started) break;
+                    if (started || c.Token.IsCancellationRequested || myGen != Volatile.Read(ref _speechGen)) break;
                 }
                 catch (Exception e) when (e is not OperationCanceledException && !started) { Log.Error("speaking with " + v.Id, e); }
             }
@@ -612,8 +625,8 @@ public sealed class Conversation : IVoice, IDisposable
         {
             _mouth.Release();
             _spokeUntil = DateTime.UtcNow.AddMilliseconds(500);
-            if (started && !c.IsCancellationRequested && !_mic.Echo && !k.Settings.Flag("voice.headphones"))
-                _ears?.Reset();
+            if (started && !_mic.Echo && !k.Settings.Flag("voice.headphones"))
+                _resetEars = true;
             if (State == Talk.Speaking && _busy) Set(Talk.Thinking);
             else if (State == Talk.Speaking) Set(_open && _mic.Running && DateTime.UtcNow < _until.AddSeconds(30) ? Talk.Listening : Talk.Off);
             if (State == Talk.Off && _wake) State = Talk.Waiting;
@@ -687,6 +700,7 @@ public sealed class Conversation : IVoice, IDisposable
             It is {now.LocalDateTime:dddd d MMMM yyyy, h:mm tt}. Next on their plan: {(next.Any() ? string.Join("; ", next) : "nothing recorded")}.
             You can control the browser, apps, and games on screen:
             - browser_open opens a URL in a named browser (such as Edge or Chrome), or opens a new tab in it.
+            - browser_tabs manages tabs safely (use action='close_others' for "close all tabs except this one", 'switch', 'list', 'close_tab', 'reopen_closed'). NEVER close the kept tab!
             - youtube_control can play, pause, search_and_play, or seek_to a timestamp (like 15 minutes / 900s) or forward/rewind on YouTube.
             - vision_look captures the actual screen/window pixels and analyzes them with Vision AI (returning 0..1000 coordinates for dice, game tokens, buttons, thumbnails, etc.).
             - click_at clicks normalized [x, y] (0..1000) coordinates inside any window (great for Ludo, canvas games, video players, and visual UI!).

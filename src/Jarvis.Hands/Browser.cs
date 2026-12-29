@@ -349,4 +349,191 @@ public static class BrowserControl
 
         return new(false, $"Unknown YouTube action: {action}");
     }
+
+    public sealed record BrowserTab(string Name, bool Selected, int X, int Y, int W, int H, IUIAutomationElement Element)
+    {
+        public int Cx => X + W / 2;
+        public int Cy => Y + H / 2;
+    }
+
+    public static List<BrowserTab> GetTabs(nint hwnd)
+    {
+        var list = new List<BrowserTab>();
+        try
+        {
+            var root = Uia.Auto.ElementFromHandle(hwnd);
+            var req = Uia.Auto.CreateCacheRequest();
+            req.AddProperty(UIA_PropertyIds.UIA_NamePropertyId);
+            req.AddProperty(UIA_PropertyIds.UIA_BoundingRectanglePropertyId);
+            req.AddProperty(UIA_PropertyIds.UIA_IsOffscreenPropertyId);
+            req.AddProperty(UIA_PropertyIds.UIA_SelectionItemIsSelectedPropertyId);
+            var cond = Uia.Auto.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_TabItemControlTypeId);
+            var all = root.FindAllBuildCache(TreeScope.TreeScope_Descendants, cond, req);
+            for (int i = 0; i < (all?.Length ?? 0); i++)
+            {
+                var el = all!.GetElement(i);
+                try
+                {
+                    if (el.CachedIsOffscreen != 0) continue;
+                    var r = el.CachedBoundingRectangle;
+                    if (r.right - r.left < 12 || r.bottom - r.top < 12) continue;
+                    var selObj = el.GetCachedPropertyValue(UIA_PropertyIds.UIA_SelectionItemIsSelectedPropertyId);
+                    var selected = selObj is bool b ? b : selObj is int k && k != 0;
+                    list.Add(new(el.CachedName ?? "", selected, r.left, r.top, r.right - r.left, r.bottom - r.top, el));
+                }
+                catch (COMException) { }
+            }
+        }
+        catch (COMException) { }
+        return list;
+    }
+
+    static BrowserTab? MatchTab(List<BrowserTab> tabs, string query)
+    {
+        var q = query.Trim();
+        return tabs
+            .Select(t => (Tab: t, Score: Math.Max(Match.Score(q, t.Name), t.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ? 0.92 : 0.0)))
+            .Where(x => x.Score >= 0.55)
+            .OrderByDescending(x => x.Score)
+            .Select(x => x.Tab)
+            .FirstOrDefault();
+    }
+
+    static bool ClickTabCloseButton(IUIAutomationElement tabEl)
+    {
+        try
+        {
+            var cond = Uia.Auto.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_ButtonControlTypeId);
+            var btns = tabEl.FindAll(TreeScope.TreeScope_Descendants, cond);
+            for (int i = 0; i < (btns?.Length ?? 0); i++)
+            {
+                var b = btns!.GetElement(i);
+                var n = b.CurrentName ?? "";
+                if (n.Contains("close", StringComparison.OrdinalIgnoreCase) || n.Contains("बंद", StringComparison.Ordinal))
+                {
+                    if (b.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId) is IUIAutomationInvokePattern inv)
+                    {
+                        inv.Invoke();
+                        return true;
+                    }
+                }
+            }
+        }
+        catch (COMException) { }
+        return false;
+    }
+
+    static bool TryInvokeCloseOtherTabsMenuItem()
+    {
+        try
+        {
+            var root = Uia.Auto.GetRootElement();
+            var cond = Uia.Auto.CreatePropertyCondition(UIA_PropertyIds.UIA_ControlTypePropertyId, UIA_ControlTypeIds.UIA_MenuItemControlTypeId);
+            var items = root.FindAll(TreeScope.TreeScope_Descendants, cond);
+            for (int i = 0; i < Math.Min(items?.Length ?? 0, 80); i++)
+            {
+                var el = items!.GetElement(i);
+                var name = el.CurrentName ?? "";
+                if (name.Contains("close other tabs", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("close all other tabs", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (el.GetCurrentPattern(UIA_PatternIds.UIA_InvokePatternId) is IUIAutomationInvokePattern inv)
+                    {
+                        inv.Invoke();
+                        return true;
+                    }
+                }
+            }
+        }
+        catch (COMException) { }
+        return false;
+    }
+
+    public static async Task<Outcome> Tabs(HandsService hands, string action, string? target = null, string? browser = null, CancellationToken c = default)
+    {
+        var act = action.Trim().ToLowerInvariant();
+        var w = FindBrowserWindow(browser);
+        if (w == null) return new(false, "No browser window is open right now.");
+        await Desk.Focus(w.Handle, c);
+
+        if (act == "new_tab") { await hands.Keys("ctrl+t", w.Handle, c); return new(true, "Opened a new tab.", true); }
+        if (act == "reopen_closed") { await hands.Keys("ctrl+shift+t", w.Handle, c); return new(true, "Reopened the last closed tab.", true); }
+
+        var tabs = GetTabs(w.Handle);
+        if (act == "list")
+        {
+            if (tabs.Count == 0) return new(false, $"Could not read open tabs in {Desk.Name(w)}.");
+            var lines = tabs.Select((t, i) => $"{i + 1}. {(t.Selected ? "[ACTIVE] " : "")}{t.Name}");
+            return new(true, string.Join("\n", lines), true);
+        }
+
+        if (act == "switch")
+        {
+            if (string.IsNullOrWhiteSpace(target)) return new(false, "Tell me which tab to switch to.");
+            var hit = MatchTab(tabs, target);
+            if (hit == null) return new(false, $"Couldn't find a tab matching “{target}”.");
+            try { if (hit.Element.GetCurrentPattern(UIA_PatternIds.UIA_SelectionItemPatternId) is IUIAutomationSelectionItemPattern sel) { sel.Select(); return new(true, $"Switched to “{hit.Name}”.", true); } } catch (COMException) { }
+            await hands.ClickScreen(hit.Cx, hit.Cy, "left", c);
+            return new(true, $"Switched to “{hit.Name}”.", true);
+        }
+
+        if (act == "close_tab")
+        {
+            if (!string.IsNullOrWhiteSpace(target))
+            {
+                var hit = MatchTab(tabs, target);
+                if (hit == null) return new(false, $"Couldn't find a tab matching “{target}”.");
+                if (!ClickTabCloseButton(hit.Element)) await hands.ClickScreen(hit.Cx, hit.Cy, "middle", c);
+                return new(true, $"Closed tab “{hit.Name}”.", true);
+            }
+            await hands.Keys("ctrl+w", w.Handle, c);
+            return new(true, $"Closed the active tab in {Desk.Name(w)}.", true);
+        }
+
+        if (act == "close_others")
+        {
+            if (tabs.Count == 0) return new(false, $"Could not read tabs in {Desk.Name(w)}, so I didn't close anything.");
+            if (tabs.Count == 1) return new(true, $"Only “{tabs[0].Name}” is open — nothing else to close.", true);
+
+            var keep = !string.IsNullOrWhiteSpace(target) ? MatchTab(tabs, target) : tabs.FirstOrDefault(t => t.Selected);
+            if (keep == null) return new(false, "I couldn't confirm which tab to keep open, so I didn't close any tabs.");
+
+            if (!keep.Selected)
+            {
+                try { if (keep.Element.GetCurrentPattern(UIA_PatternIds.UIA_SelectionItemPatternId) is IUIAutomationSelectionItemPattern sel) sel.Select(); } catch (COMException) { await hands.ClickScreen(keep.Cx, keep.Cy, "left", c); }
+                await Task.Delay(180, c);
+                tabs = GetTabs(w.Handle);
+                keep = tabs.FirstOrDefault(t => t.Selected) ?? keep;
+            }
+
+            // Primary: Right-click the selected tab to use the browser's built-in "Close other tabs" command (never closes the active tab!)
+            await hands.ClickScreen(keep.Cx, keep.Cy, "right", c);
+            await Task.Delay(280, c);
+            if (TryInvokeCloseOtherTabsMenuItem())
+            {
+                await Task.Delay(250, c);
+                var after = GetTabs(w.Handle);
+                return new(true, $"Closed other tabs and kept “{keep.Name}” ({after.Count} tab remaining).", after.Count <= 1 || after.Count < tabs.Count);
+            }
+            await hands.Keys("escape", w.Handle, c);
+            await Task.Delay(100, c);
+
+            // Fallback: Close ONLY non-selected tabs one by one via their close button or middle-click (never closing the selected tab)
+            int closed = 0;
+            for (int step = 0; step < 30; step++)
+            {
+                var cur = GetTabs(w.Handle);
+                var other = cur.LastOrDefault(t => !t.Selected);
+                if (other == null || cur.Count <= 1) break;
+                if (!ClickTabCloseButton(other.Element))
+                    await hands.ClickScreen(other.Cx, other.Cy, "middle", c);
+                await Task.Delay(160, c);
+                if (GetTabs(w.Handle).Count < cur.Count) closed++;
+                else break;
+            }
+            return new(closed > 0, closed > 0 ? $"Closed {closed} other tab(s) and kept “{keep.Name}”." : $"Could not close the other tabs cleanly, so I kept “{keep.Name}” safe.", closed > 0);
+        }
+
+        return new(false, $"Unknown browser tab action: {action}");
+    }
 }

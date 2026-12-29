@@ -189,8 +189,8 @@ public static class Router
             var m = rx.Match(t);
             if (!m.Success) continue;
             var slots = new Dictionary<string, string>();
-            // "next" and "back" may match nothing: then they only say which shape the sentence had.
-            foreach (var g in rx.GetGroupNames()) if (!char.IsDigit(g[0]) && m.Groups[g].Success) { var v = m.Groups[g].Value.Trim(); if (v.Length > 0 || g is "next" or "back") slots[g] = v.Length > 0 ? v : "1"; }
+            // "next", "back", and "op_*" flag groups may match empty string: then they only say which shape the sentence had.
+            foreach (var g in rx.GetGroupNames()) if (!char.IsDigit(g[0]) && m.Groups[g].Success) { var v = m.Groups[g].Value.Trim(); if (v.Length > 0 || g is "next" or "back" || g.StartsWith("op_")) slots[g] = v.Length > 0 ? v : "1"; }
             if (name is "app.open" or "click" or "window" && slots.Values.Any(Join.IsMatch)) return null;
             if (name is "workspace" && Join.IsMatch(t)) return null; // two wishes; one of them must not be dropped
             return new(name, lang, slots);

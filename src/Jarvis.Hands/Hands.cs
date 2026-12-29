@@ -208,6 +208,30 @@ public sealed partial class HandsService(IPointer? pointer = null)
         finally { One.Release(); }
     }
 
+    /// <summary>Clicks raw screen coordinates with left, right, or middle mouse button (restores cursor afterwards).</summary>
+    public async Task ClickScreen(int screenX, int screenY, string button = "left", CancellationToken c = default)
+    {
+        await One.WaitAsync(c);
+        try
+        {
+            Win.GetCursorPos(out var home);
+            int vx = Win.GetSystemMetrics(76), vy = Win.GetSystemMetrics(77), vw = Win.GetSystemMetrics(78), vh = Win.GetSystemMetrics(79);
+            var m = new Win.MOUSEINPUT { X = (int)(((screenX - vx) * 65536L + vw / 2) / vw), Y = (int)(((screenY - vy) * 65536L + vh / 2) / vh), Flags = 0xC001 };
+            Win.INPUT I(uint f) => new() { Type = 0, M = m with { Flags = f } };
+            var (down, up) = button switch
+            {
+                "right" => (0x0008u, 0x0010u),
+                "middle" => (0x0020u, 0x0040u),
+                _ => (0x0002u, 0x0004u),
+            };
+            Win.SendInput(3, [I(0xC001), I(down), I(up)], Marshal.SizeOf<Win.INPUT>());
+            await Task.Delay(80, c);
+            if (button != "right") Win.SetCursorPos(home.X, home.Y);
+            _sight = null;
+        }
+        finally { One.Release(); }
+    }
+
     /// <summary>Types raw text directly into the currently focused element in a window (used for URLs/search boxes).</summary>
     public async Task PasteOrType(string text, nint window, CancellationToken c = default)
     {
